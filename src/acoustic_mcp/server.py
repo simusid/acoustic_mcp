@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
 
-from .services import db_amplitude, fftfreq, peak, rms, window_hann
+from .services import db_amplitude, fftfreq, peak, read_mp3, read_wav, rms, window_hann, write_mp3, write_wav
 
 mcp = FastMCP("acoustic-mcp")
 
@@ -35,6 +35,42 @@ def tool_peak(x_ref: str, out_ref: str, axis: int = -1, keepdims: bool = False) 
 def tool_db_amplitude(x_ref: str, out_ref: str, ref: float = 1.0, amin: float = 1e-12) -> dict:
     """Convert amplitude values to dB scale."""
     return db_amplitude(x_ref=x_ref, out_ref=out_ref, ref=ref, amin=amin)
+
+
+@mcp.tool()
+def tool_read_wav(in_ref: str, out_ref: str, mono: bool = False, dtype: str = "float32") -> dict:
+    """Read a WAV file into an array reference."""
+    return read_wav(in_ref=in_ref, out_ref=out_ref, mono=mono, dtype=dtype)
+
+
+@mcp.tool()
+def tool_write_wav(
+    x_ref: str,
+    out_ref: str,
+    fs: float | None = None,
+    axis_time: int = -1,
+    subtype: str = "PCM_16",
+) -> dict:
+    """Write an array reference to a WAV file."""
+    return write_wav(x_ref=x_ref, out_ref=out_ref, fs=fs, axis_time=axis_time, subtype=subtype)
+
+
+@mcp.tool()
+def tool_read_mp3(in_ref: str, out_ref: str, mono: bool = False, dtype: str = "float32") -> dict:
+    """Read an MP3 file into an array reference."""
+    return read_mp3(in_ref=in_ref, out_ref=out_ref, mono=mono, dtype=dtype)
+
+
+@mcp.tool()
+def tool_write_mp3(
+    x_ref: str,
+    out_ref: str,
+    fs: float | None = None,
+    axis_time: int = -1,
+    bitrate_kbps: int = 192,
+) -> dict:
+    """Write an array reference to an MP3 file."""
+    return write_mp3(x_ref=x_ref, out_ref=out_ref, fs=fs, axis_time=axis_time, bitrate_kbps=bitrate_kbps)
 
 
 if __name__ == "__main__":

@@ -182,11 +182,18 @@ This repository now includes a minimal Python MCP server with the following impl
 - `rms`
 - `peak`
 - `db_amplitude`
+- `read_wav`
+- `write_wav`
+- `read_mp3`
+- `write_mp3`
 
 Code location:
 - `src/acoustic_mcp/services.py` (tool logic + validation)
 - `src/acoustic_mcp/server.py` (MCP tool registration)
 - `src/acoustic_mcp/refs.py` (shared file-reference I/O and metadata sidecars)
+
+Notes:
+- MP3 read/write uses `ffmpeg` on `PATH`.
 
 Run the local tests:
 

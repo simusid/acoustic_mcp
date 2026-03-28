@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+import soundfile as sf
 from scipy.signal import windows
 
 from .errors import ToolError
-from .refs import load_array, safe_error_payload, write_array_result
+from .refs import load_array, ref_to_path, safe_error_payload, write_array_result, write_file_result
 
 
 def _normalize_axis(axis: int, ndim: int) -> int:
@@ -32,6 +37,82 @@ def _reduced_axis_time(axis_time: int | None, reduced_axis: int, keepdims: bool,
     if reduced_axis < time_axis:
         return time_axis - 1
     return time_axis
+
+
+def _channels_meta(signal: np.ndarray) -> list[str] | str:
+    if signal.ndim == 1:
+        return "mono"
+    return [f"ch{i}" for i in range(signal.shape[0])]
+
+
+def _resolve_fs(explicit_fs: float | None, meta: dict[str, Any]) -> float:
+    fs_value = explicit_fs if explicit_fs is not None else meta.get("fs")
+    if fs_value is None:
+        raise ToolError("E_PARAM_MISSING", "fs is required (missing argument and metadata)", {})
+    try:
+        fs_float = float(fs_value)
+    except Exception as exc:
+        raise ToolError("E_PARAM_RANGE", "fs must be numeric", {"fs": fs_value}) from exc
+    if fs_float <= 0:
+        raise ToolError("E_PARAM_RANGE", "fs must be > 0", {"fs": fs_float})
+    return fs_float
+
+
+def _to_time_last(data: np.ndarray, mono: bool) -> np.ndarray:
+    if data.ndim == 1:
+        return data
+    if data.ndim != 2:
+        raise ToolError("E_SHAPE_MISMATCH", "Audio read must be 1D or 2D", {"shape": list(data.shape)})
+
+    if mono:
+        return np.mean(data, axis=1)
+    # soundfile is (samples, channels); internal convention is time-last.
+    return np.moveaxis(data, 0, -1)
+
+
+def _to_soundfile_layout(x: np.ndarray, axis_time: int) -> np.ndarray:
+    if x.ndim == 1:
+        return x
+    if x.ndim != 2:
+        raise ToolError("E_SHAPE_MISMATCH", "Audio write expects 1D mono or 2D multichannel array", {"shape": list(x.shape)})
+
+    axis_n = _normalize_axis(axis_time, x.ndim)
+    # soundfile expects (samples, channels)
+    return np.moveaxis(x, axis_n, 0)
+
+
+def _run_ffmpeg(args: list[str]) -> None:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise ToolError("E_INTERNAL", "ffmpeg is required for MP3 operations but was not found on PATH", {})
+
+    try:
+        completed = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        if completed.stderr:
+            # ffmpeg can emit non-fatal stderr lines; keep as warning only when needed later.
+            return
+    except subprocess.CalledProcessError as exc:
+        raise ToolError(
+            "E_INTERNAL",
+            "ffmpeg command failed",
+            {"stderr": (exc.stderr or "").strip()[:800]},
+        ) from exc
+
+
+def _validate_audio_input(path: Path, expected_suffix: str, field_name: str) -> None:
+    if not path.exists():
+        raise ToolError("E_REF_NOT_FOUND", f"{field_name} was not found", {"path": str(path)})
+    if path.suffix.lower() != expected_suffix:
+        raise ToolError(
+            "E_REF_INVALID",
+            f"{field_name} must point to a {expected_suffix} file",
+            {"path": str(path)},
+        )
 
 
 def fftfreq(*, n: int, fs: float, out_ref: str | None = None) -> dict[str, Any]:
@@ -138,6 +219,144 @@ def db_amplitude(*, x_ref: str, out_ref: str, ref: float = 1.0, amin: float = 1e
             axis_time=meta.get("axis_time", -1),
             units="dB",
             channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def read_wav(*, in_ref: str, out_ref: str, mono: bool = False, dtype: str = "float32") -> dict[str, Any]:
+    try:
+        in_path = ref_to_path(in_ref, "in_ref")
+        _validate_audio_input(in_path, ".wav", "in_ref")
+
+        signal, fs = sf.read(in_path, dtype=dtype, always_2d=False)
+        x = _to_time_last(np.asarray(signal), mono=mono)
+        return write_array_result(
+            array=x,
+            out_ref=out_ref,
+            tool="read_wav",
+            fs=float(fs),
+            axis_time=-1,
+            units="normalized",
+            channels=_channels_meta(x),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def write_wav(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float | None = None,
+    axis_time: int = -1,
+    subtype: str = "PCM_16",
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "WAV writing does not support complex arrays", {"dtype": str(x.dtype)})
+
+        fs_val = _resolve_fs(fs, meta)
+        y = _to_soundfile_layout(np.asarray(x), axis_time=axis_time)
+        out_path = ref_to_path(out_ref, "out_ref")
+        if out_path.suffix.lower() != ".wav":
+            raise ToolError("E_REF_INVALID", "out_ref must end with .wav", {"path": str(out_path)})
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(out_path, y, samplerate=int(round(fs_val)), format="WAV", subtype=subtype)
+
+        return write_file_result(
+            out_ref=out_ref,
+            tool="write_wav",
+            fs=fs_val,
+            shape=list(np.asarray(y).shape),
+            dtype=str(np.asarray(y).dtype),
+            axis_time=0,
+            units=meta.get("units", "normalized"),
+            channels="mono" if np.asarray(y).ndim == 1 else [f"ch{i}" for i in range(np.asarray(y).shape[1])],
+            extra_meta={"format": "wav", "subtype": subtype},
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def read_mp3(*, in_ref: str, out_ref: str, mono: bool = False, dtype: str = "float32") -> dict[str, Any]:
+    try:
+        in_path = ref_to_path(in_ref, "in_ref")
+        _validate_audio_input(in_path, ".mp3", "in_ref")
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp_wav:
+            ffmpeg_args = ["-y", "-i", str(in_path), "-vn", "-f", "wav"]
+            if mono:
+                ffmpeg_args.extend(["-ac", "1"])
+            ffmpeg_args.append(tmp_wav.name)
+            _run_ffmpeg(ffmpeg_args)
+
+            signal, fs = sf.read(tmp_wav.name, dtype=dtype, always_2d=False)
+
+        x = _to_time_last(np.asarray(signal), mono=mono)
+        return write_array_result(
+            array=x,
+            out_ref=out_ref,
+            tool="read_mp3",
+            fs=float(fs),
+            axis_time=-1,
+            units="normalized",
+            channels=_channels_meta(x),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def write_mp3(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float | None = None,
+    axis_time: int = -1,
+    bitrate_kbps: int = 192,
+) -> dict[str, Any]:
+    try:
+        if bitrate_kbps < 32:
+            raise ToolError("E_PARAM_RANGE", "bitrate_kbps must be >= 32", {"bitrate_kbps": bitrate_kbps})
+
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "MP3 writing does not support complex arrays", {"dtype": str(x.dtype)})
+
+        fs_val = _resolve_fs(fs, meta)
+        y = _to_soundfile_layout(np.asarray(x), axis_time=axis_time).astype(np.float32, copy=False)
+
+        out_path = ref_to_path(out_ref, "out_ref")
+        if out_path.suffix.lower() != ".mp3":
+            raise ToolError("E_REF_INVALID", "out_ref must end with .mp3", {"path": str(out_path)})
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp_wav:
+            sf.write(tmp_wav.name, y, samplerate=int(round(fs_val)), format="WAV", subtype="PCM_16")
+            ffmpeg_args = [
+                "-y",
+                "-i",
+                tmp_wav.name,
+                "-vn",
+                "-codec:a",
+                "libmp3lame",
+                "-b:a",
+                f"{int(bitrate_kbps)}k",
+                str(out_path),
+            ]
+            _run_ffmpeg(ffmpeg_args)
+
+        return write_file_result(
+            out_ref=out_ref,
+            tool="write_mp3",
+            fs=fs_val,
+            shape=list(np.asarray(y).shape),
+            dtype=str(np.asarray(y).dtype),
+            axis_time=0,
+            units=meta.get("units", "normalized"),
+            channels="mono" if np.asarray(y).ndim == 1 else [f"ch{i}" for i in range(np.asarray(y).shape[1])],
+            extra_meta={"format": "mp3", "bitrate_kbps": int(bitrate_kbps)},
         )
     except Exception as exc:
         return safe_error_payload(exc)

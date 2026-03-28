@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -13,7 +14,17 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from acoustic_mcp.services import db_amplitude, fftfreq, peak, rms, window_hann
+from acoustic_mcp.services import (
+    db_amplitude,
+    fftfreq,
+    peak,
+    read_mp3,
+    read_wav,
+    rms,
+    window_hann,
+    write_mp3,
+    write_wav,
+)
 
 
 def to_uri(path: Path) -> str:
@@ -73,6 +84,62 @@ class ServiceTests(unittest.TestCase):
         result = rms(x_ref="/tmp/x.npy", out_ref=to_uri(self.tmp_path / "out.npy"))
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "E_REF_INVALID")
+
+    def test_write_and_read_wav(self) -> None:
+        x = np.stack(
+            [
+                np.linspace(-0.25, 0.25, 1024, dtype=np.float32),
+                np.linspace(0.25, -0.25, 1024, dtype=np.float32),
+            ],
+            axis=0,
+        )
+        x_path = self.tmp_path / "stereo.npy"
+        np.save(x_path, x)
+
+        wav_path = self.tmp_path / "audio.wav"
+        write_result = write_wav(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(wav_path),
+            fs=16000,
+            axis_time=-1,
+            subtype="FLOAT",
+        )
+        self.assertTrue(write_result["ok"])
+        self.assertTrue(wav_path.exists())
+
+        out_array = self.tmp_path / "read.npy"
+        read_result = read_wav(in_ref=to_uri(wav_path), out_ref=to_uri(out_array), mono=False, dtype="float32")
+        self.assertTrue(read_result["ok"])
+
+        y = np.load(out_array)
+        self.assertEqual(y.shape, x.shape)
+        self.assertTrue(np.allclose(y, x, atol=1e-6))
+
+        meta = json.loads(Path(str(out_array) + ".meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["tool"], "read_wav")
+        self.assertEqual(meta["fs"], 16000.0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required for MP3 tests")
+    def test_write_and_read_mp3(self) -> None:
+        fs = 16000
+        t = np.arange(0, fs // 4, dtype=np.float32) / fs
+        x = (0.2 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+        x_path = self.tmp_path / "tone.npy"
+        np.save(x_path, x)
+
+        mp3_path = self.tmp_path / "tone.mp3"
+        write_result = write_mp3(x_ref=to_uri(x_path), out_ref=to_uri(mp3_path), fs=fs, axis_time=-1, bitrate_kbps=128)
+        self.assertTrue(write_result["ok"])
+        self.assertTrue(mp3_path.exists())
+
+        out_array = self.tmp_path / "tone_from_mp3.npy"
+        read_result = read_mp3(in_ref=to_uri(mp3_path), out_ref=to_uri(out_array), mono=True, dtype="float32")
+        self.assertTrue(read_result["ok"])
+
+        y = np.load(out_array)
+        self.assertEqual(y.ndim, 1)
+        self.assertGreater(y.size, 0)
+        self.assertGreater(float(np.max(np.abs(y))), 0.01)
 
 
 if __name__ == "__main__":

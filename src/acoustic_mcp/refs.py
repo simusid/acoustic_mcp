@@ -30,6 +30,13 @@ def _path_from_parsed(parsed: ParseResult) -> Path:
     return Path(unquote(parsed.path))
 
 
+def ref_to_path(uri: str, field_name: str, *, allow_fragment: bool = False) -> Path:
+    parsed = parse_file_uri(uri, field_name)
+    if parsed.fragment and not allow_fragment:
+        raise ToolError("E_REF_INVALID", f"{field_name} does not support URI fragments", {"value": uri})
+    return _path_from_parsed(parsed)
+
+
 def _read_optional_meta(path: Path) -> dict[str, Any]:
     meta_path = Path(str(path) + ".meta.json")
     if not meta_path.exists():
@@ -132,6 +139,50 @@ def write_array_result(
         raise
     except Exception as exc:  # pragma: no cover - fallback
         raise ToolError("E_REF_WRITE", "Failed to write output", {"path": str(path)}) from exc
+
+    return {
+        "ok": True,
+        "out_ref": out_ref,
+        "meta_ref": f"file://{meta_path}",
+        "warnings": warnings or [],
+    }
+
+
+def write_file_result(
+    *,
+    out_ref: str,
+    tool: str,
+    fs: float | int | None = None,
+    shape: list[int] | None = None,
+    dtype: str | None = None,
+    axis_time: int | None = -1,
+    units: str = "normalized",
+    channels: list[str] | str | None = None,
+    warnings: list[str] | None = None,
+    extra_meta: dict[str, Any] | None = None,
+    require_exists: bool = True,
+) -> dict[str, Any]:
+    path = ref_to_path(out_ref, "out_ref", allow_fragment=False)
+    if require_exists and not path.exists():
+        raise ToolError("E_REF_WRITE", "Expected output file does not exist", {"path": str(path)})
+
+    try:
+        meta_path = Path(str(path) + ".meta.json")
+        meta: dict[str, Any] = {
+            "fs": fs,
+            "shape": shape,
+            "dtype": dtype,
+            "axis_time": axis_time,
+            "units": units,
+            "channels": channels if channels is not None else "mono",
+            "tool": tool,
+            "version": VERSION,
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    except Exception as exc:  # pragma: no cover - fallback
+        raise ToolError("E_REF_WRITE", "Failed to write metadata sidecar", {"path": str(path)}) from exc
 
     return {
         "ok": True,
