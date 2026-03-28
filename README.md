@@ -1,10 +1,17 @@
 # Acoustic MCP
-Collection of MCP services for foundational and advanced acoustic signal processing.
+Collection of MCP services for US Navy-style undersea acoustics, sonar, hydrophone-array processing, and related digital signal processing workflows.
 
 Primary implementation contract: `API_SPEC.md`.
+This README intentionally narrows the project scope to US Navy-style undersea acoustics; the draft API spec is broader and should be converged to this mission focus over time.
 
 ## Architecture
 These services are designed for LLM tool use, so context size and deterministic behavior are first-class requirements.
+
+Primary mission focus:
+- Passive and active undersea acoustics
+- Hydrophone and towed-array processing
+- Narrowband and broadband sonar analysis
+- Deterministic, file-referenced DSP pipelines rather than consumer audio workflows
 
 Signals and feature tensors are passed by reference (`file_path` or `file_uri`) rather than inline arrays.
 
@@ -18,8 +25,8 @@ Each array reference should include a small metadata sidecar (JSON/TOML) with:
 - `shape`
 - `dtype`
 - `axis_time` (default `-1`)
-- `channels` (`mono`, `multi`, or channel labels)
-- `units` (`Pa`, normalized, `dB_SPL`, etc.)
+- `channels` (`mono`, `multi`, hydrophone element labels, or channel labels)
+- `units` (`Pa`, `uPa`, normalized, `dB re 1 uPa`, etc.)
 
 ## Function Contract Conventions
 All function signatures below are conceptual API contracts.
@@ -27,7 +34,7 @@ All function signatures below are conceptual API contracts.
 Conventions:
 - Inputs and outputs use references, e.g. `x_ref`, `X_ref`, `out_ref`.
 - Time is on `axis=-1` by default.
-- Functions should support mono and multichannel tensors.
+- Functions should support mono, multichannel, and hydrophone-array tensors.
 - Every transform should preserve or update metadata.
 - dB APIs should be explicit about amplitude vs power:
   - `db_amplitude(x, ref)`
@@ -36,7 +43,7 @@ Conventions:
   - `power_from_db(db, ref)`
 
 ## Minimal V1 Functions
-This is the recommended baseline for implementation.
+This is the recommended baseline for implementation of the undersea-acoustics core.
 
 ### 1) FFT and Time-Frequency
 - `fft(x_ref, out_ref, n=None, axis=-1, norm="backward")`
@@ -93,7 +100,7 @@ This is the recommended baseline for implementation.
 - `upsample_zero_insert(x_ref, out_ref, factor, axis=-1)`
 - `interpolate(x_ref, out_ref, factor, axis=-1, method="linear")`
 
-### 5) Levels, Weighting, and Band Metrics
+### 5) Levels and Band Metrics
 - `rms(x_ref, out_ref, axis=-1, keepdims=False)`
 - `peak(x_ref, out_ref, axis=-1, keepdims=False)`
 - `peak_to_peak(x_ref, out_ref, axis=-1, keepdims=False)`
@@ -104,12 +111,6 @@ This is the recommended baseline for implementation.
 - `db_power(p_ref, out_ref, ref=1.0, amin=1e-24)`
 - `amplitude_from_db(db_ref, out_ref, ref=1.0)`
 - `power_from_db(db_ref, out_ref, ref=1.0)`
-- `spl(x_ref, out_ref, ref_pa=20e-6, axis=-1, weighting="Z")`
-- `a_weighting_filter(fs, out_ref)`
-- `c_weighting_filter(fs, out_ref)`
-- `z_weighting_filter(fs, out_ref)`
-- `apply_weighting(x_ref, out_ref, fs, curve="A")`
-- `octave_band_levels(x_ref, out_ref, fs, fraction=1, fmin=20.0, fmax=20000.0, weighting="Z")`
 
 ### 6) Statistics and Feature Extraction
 - `mean(x_ref, out_ref, axis=-1, keepdims=False)`
@@ -119,13 +120,10 @@ This is the recommended baseline for implementation.
 - `skewness(x_ref, out_ref, axis=-1, bias=True)`
 - `percentile(x_ref, out_ref, p, axis=-1, keepdims=False)`
 - `histogram(x_ref, out_ref, bins, range=None, density=False)`
-- `zcr(x_ref, out_ref, frame_len, hop_len, center=False)`
 - `spectral_centroid(S_ref, out_ref, fs, axis_freq=-2)`
 - `spectral_bandwidth(S_ref, out_ref, fs, p=2, axis_freq=-2)`
 - `spectral_rolloff(S_ref, out_ref, fs, roll_percent=0.85, axis_freq=-2)`
 - `spectral_flux(S_ref, out_ref, axis_time=-1, norm="l2")`
-- `mfcc(x_ref, out_ref, fs, n_mfcc=13, n_mels=40, frame_len=1024, hop_len=256, fmin=0, fmax=None, lifter=0)`
-- `log_mel_spectrogram(x_ref, out_ref, fs, n_mels=64, frame_len=1024, hop_len=256, fmin=0, fmax=None)`
 
 ### 7) Time and Frequency Index Utilities
 - `time_vector(n, fs, out_ref)`
@@ -134,18 +132,67 @@ This is the recommended baseline for implementation.
 - `freq_to_bin(f, fs, n, one_sided=True)`
 - `bin_to_freq(k, fs, n, one_sided=True)`
 
-### 8) Detection, Delay, and Room Acoustics
+### 8) Detection, Delay, and Undersea Acoustics
 - `envelope(x_ref, out_ref, method="hilbert", lp_cutoff=None, fs=None)`
-- `onset_detection(x_ref, out_ref, fs, frame_len, hop_len, method="spectral_flux")`
-- `transient_detect(x_ref, out_ref, fs, threshold, refractory_s)`
 - `gcc_phat(x_ref, y_ref, out_ref, fs, max_tau=None, interp=1)`
 - `tdoa_from_gcc(gcc_ref, out_ref, fs)`
 - `deconvolve_ir(x_ref, y_ref, out_ref, regularization=1e-8)`
-- `rt60(ir_ref, out_ref, fs, method="schroeder", bands=None)`
-- `edt(ir_ref, out_ref, fs, bands=None)`
-- `clarity_c50(ir_ref, out_ref, fs)`
-- `clarity_c80(ir_ref, out_ref, fs)`
-- `drr(ir_ref, out_ref, fs, direct_window_ms=5.0)`
+
+## Candidate Undersea Acoustics / Sonar Functions
+These are not yet implemented, but they are high-priority placeholders for a more mission-aligned undersea acoustics roadmap.
+
+### 9) Array Processing and Beamforming
+- `beamform_delay_sum(x_ref, out_ref, fs, geometry_ref, steering_ref, shading=None)`
+- `beamform_capon(x_ref, out_ref, fs, geometry_ref, steering_ref, diagonal_loading=0.0)`
+- `beamform_music(x_ref, out_ref, fs, geometry_ref, steering_grid_ref, n_sources)`
+- `steering_vector(out_ref, geometry_ref, fs, azimuth_deg, elevation_deg=None, sound_speed=1500.0)`
+- `array_manifold(out_ref, geometry_ref, fs, steering_grid_ref, sound_speed=1500.0)`
+- `covariance_matrix(x_ref, out_ref, axis_time=-1, normalize=False)`
+- `cross_spectral_matrix(X_ref, out_ref, axis_freq=-2, axis_time=-1, average=True)`
+- `beam_time_record(x_ref, out_ref, fs, geometry_ref, steering_grid_ref, method="delay_sum")`
+- `bearing_frequency_record(x_ref, out_ref, fs, geometry_ref, frame_len, hop_len, steering_grid_ref, method="capon")`
+
+### 10) Tonal, LOFAR, and DEMON Analysis
+- `lofar_spectrogram(x_ref, out_ref, fs, frame_len, hop_len, n_fft=None, averaging=None)`
+- `demon_demodulate(x_ref, out_ref, fs, band_ref=None, envelope_method="hilbert")`
+- `cepstrum(x_ref, out_ref, axis=-1, mode="real")`
+- `harmonic_grouping(S_ref, out_ref, fs, axis_freq=-2, tolerance_cents=50.0)`
+- `tonal_track(S_ref, out_ref, fs, axis_freq=-2, axis_time=-1, method="peak_link")`
+
+### 11) Detection and Decision Support
+- `cfar_detect(x_ref, out_ref, axis=-1, method="ca", guard_cells=2, reference_cells=8, pfa=1e-6)`
+- `energy_detect(x_ref, out_ref, axis=-1, threshold, normalize=False)`
+- `line_detect(S_ref, out_ref, axis_freq=-2, axis_time=-1, method="hough")`
+- `snr_estimate(x_ref, out_ref, signal_region_ref=None, noise_region_ref=None, axis=-1)`
+- `false_alarm_rate(det_ref, out_ref, truth_ref=None, axis=-1)`
+
+### 12) Active Sonar and Doppler Processing
+- `matched_filter(x_ref, h_ref, out_ref, mode="full", normalize=False)`
+- `pulse_compress(x_ref, replica_ref, out_ref, mode="same", window=None)`
+- `ambiguity_function(x_ref, replica_ref, out_ref, fs, doppler_grid_ref=None)`
+- `doppler_compensate(x_ref, out_ref, fs, doppler_hz, axis=-1)`
+- `cross_ambiguity(x_ref, y_ref, out_ref, fs, doppler_grid_ref=None)`
+
+### 13) Propagation and Environmental Compensation
+- `sound_speed_profile_interp(profile_ref, out_ref, depth_ref, method="linear")`
+- `absorption_loss(out_ref, f_ref=None, temperature_c=10.0, salinity_ppt=35.0, depth_m=0.0, pH=8.0)`
+- `transmission_loss(out_ref, range_ref, spreading="spherical", absorption_ref=None)`
+- `multipath_model(out_ref, geometry_ref, bathymetry_ref=None, sound_speed_profile_ref=None)`
+- `propagation_delay(out_ref, geometry_ref, sound_speed=1500.0, path_ref=None)`
+
+### 14) Calibration and Array Conditioning
+- `sensor_calibrate(x_ref, out_ref, calibration_ref, axis_channel=0)`
+- `channel_equalize(x_ref, out_ref, eq_ref, axis_channel=0)`
+- `clock_drift_correct(x_ref, out_ref, fs, drift_ppm, axis=-1)`
+- `phase_align_channels(x_ref, out_ref, reference_channel=0, axis_channel=0, axis_time=-1)`
+- `array_geometry_validate(geometry_ref, out_ref, tolerance_m=1e-3)`
+
+### 15) Denoising and Interference Suppression
+- `spectral_subtract(x_ref, out_ref, noise_ref=None, axis=-1, floor=0.0)`
+- `wiener_denoise(x_ref, out_ref, noise_ref=None, axis=-1)`
+- `adaptive_line_enhancer(x_ref, out_ref, delay, filter_len, step_size, axis=-1)`
+- `impulsive_noise_blank(x_ref, out_ref, threshold, refractory_samples=0, axis=-1)`
+- `noise_whiten(x_ref, out_ref, method="lpc", axis=-1)`
 
 ## V2 / Advanced Methods
 These are high-value extensions once V1 contracts and tests are stable.
@@ -174,8 +221,8 @@ These are high-value extensions once V1 contracts and tests are stable.
 - Prefer explicit names over overloaded behavior.
 - Document default conventions clearly in one place to reduce LLM prompt overhead.
 
-## Current Implementation (Initial MCP Services)
-This repository now includes a minimal Python MCP server with the following implemented services:
+## Current Implementation
+This repository now includes a minimal Python MCP server with the following implemented mission-core services:
 
 - `fftfreq`
 - `rfftfreq`
@@ -202,6 +249,8 @@ This repository now includes a minimal Python MCP server with the following impl
 - `peak_to_peak`
 - `clip`
 - `db_amplitude`
+
+Support and workflow utilities currently implemented:
 - `read_wav`
 - `write_wav`
 - `read_mp3`
@@ -217,7 +266,7 @@ Code location:
 - `src/acoustic_mcp/refs.py` (shared file-reference I/O and metadata sidecars)
 
 Notes:
-- MP3 read/write uses `ffmpeg` on `PATH`.
+- MP3 read/write uses `ffmpeg` on `PATH` and is included as a convenience utility, not as a calibrated undersea-acoustics data format recommendation.
 
 Run the local tests:
 
