@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from mcp.server.fastmcp import FastMCP
 
 from .services import db_amplitude, fftfreq, peak, read_mp3, read_wav, rms, window_hann, write_mp3, write_wav
@@ -74,4 +76,9 @@ def tool_write_mp3(
 
 
 if __name__ == "__main__":
-    mcp.run()
+    transport = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
+    valid_transports = {"stdio", "sse", "streamable-http"}
+    if transport not in valid_transports:
+        raise ValueError(f"Invalid MCP_TRANSPORT={transport!r}. Expected one of {sorted(valid_transports)}")
+
+    mcp.run(transport=transport)

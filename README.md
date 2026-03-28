@@ -220,3 +220,28 @@ npx @modelcontextprotocol/inspector
 - Arguments: `-m acoustic_mcp.server`
 - Environment: `PYTHONPATH=src`
 - Working directory: this repo root
+
+## Simple Flask Chat App (OpenAI + MCP Tools)
+This repository now includes a minimal Flask chat app at `chat_app.py` that:
+- reads `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL`
+- connects to this MCP server as a remote MCP tool (`type: "mcp"`)
+- lets the model call exposed `tool_*` functions during chat
+
+### 1) Start this MCP server in streamable HTTP mode
+```bash
+PYTHONPATH=src MCP_TRANSPORT=streamable-http python3 -m acoustic_mcp.server
+```
+
+By default the MCP endpoint is: `http://127.0.0.1:8000/mcp`
+
+### 2) Start the Flask chat app
+```bash
+export OPENAI_API_KEY="your_key"
+export OPENAI_BASE_URL="https://api.openai.com/v1"
+export OPENAI_MODEL="gpt-4.1-mini"
+export MCP_SERVER_URL="http://127.0.0.1:8000/mcp"
+
+python3 chat_app.py
+```
+
+Then open: `http://127.0.0.1:5001`
