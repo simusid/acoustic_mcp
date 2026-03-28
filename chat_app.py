@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import anyio
 from flask import Flask, jsonify, render_template_string, request, session
@@ -15,20 +17,25 @@ app.secret_key = os.getenv("FLASK_SECRET_KEY", "dev-only-secret-change-me")
 
 SYSTEM_PROMPT = (
     "You are an acoustic DSP assistant. Use the connected MCP tools whenever the user asks for "
-    "signal-processing calculations or audio file operations. Explain results clearly and briefly."
+    "signal-processing calculations or audio file operations. For file-based scalar analysis results, "
+    "render the final value with scalar_to_text or write_text so the answer artifact can be reused in chat. "
+    "Explain results clearly and briefly."
 )
 
 MCP_ALLOWED_TOOLS = [
-    "tool_fftfreq",
-    "tool_window_hann",
-    "tool_rms",
-    "tool_peak",
-    "tool_db_amplitude",
-    "tool_read_wav",
-    "tool_write_wav",
-    "tool_read_mp3",
-    "tool_write_mp3",
-    "tool_list_files",
+    "fftfreq",
+    "window_hann",
+    "rms",
+    "peak",
+    "db_amplitude",
+    "read_wav",
+    "write_wav",
+    "read_mp3",
+    "write_mp3",
+    "list_files",
+    "write_text",
+    "read_text",
+    "scalar_to_text",
 ]
 
 PAGE_HTML = """
@@ -225,6 +232,80 @@ def _extract_text(response: Any) -> str:
     return "\n".join(pieces).strip()
 
 
+def _file_uri_to_path(uri: str) -> Path | None:
+    try:
+        parsed = urlparse(uri)
+    except Exception:
+        return None
+    if parsed.scheme != "file" or not parsed.path:
+        return None
+    path = Path(unquote(parsed.path))
+    if not path.is_absolute():
+        return None
+    return path
+
+
+def _read_text_from_file_uri(uri: str, max_chars: int = 12000) -> str | None:
+    path = _file_uri_to_path(uri)
+    if path is None or not path.exists() or not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception:
+        return None
+    if max_chars > 0 and len(text) > max_chars:
+        return text[:max_chars]
+    return text
+
+
+def _tool_payload(result: dict[str, Any]) -> dict[str, Any] | None:
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return structured
+    if isinstance(result.get("ok"), bool):
+        return result
+
+    content = result.get("content")
+    if not isinstance(content, list):
+        return None
+
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if not isinstance(text, str):
+            continue
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _tool_answer_text(tool_name: str, result: dict[str, Any]) -> str | None:
+    payload = _tool_payload(result)
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return None
+
+    inline_text = payload.get("text")
+    if isinstance(inline_text, str) and inline_text.strip():
+        return inline_text.strip()
+
+    ref_keys = ["answer_ref", "text_ref"]
+    if tool_name in {"write_text", "scalar_to_text"}:
+        ref_keys.append("out_ref")
+    for key in ref_keys:
+        ref_value = payload.get(key)
+        if not isinstance(ref_value, str):
+            continue
+        text = _read_text_from_file_uri(ref_value)
+        if text is not None and text.strip():
+            return text.strip()
+    return None
+
+
 def _mcp_tool() -> dict[str, Any]:
     mcp_server_url = _mcp_server_url()
     return {
@@ -319,7 +400,12 @@ def _chat_with_remote_mcp(client: OpenAI, model: str, input_items: list[dict[str
     )
 
 
-def _chat_with_function_bridge(client: OpenAI, model: str, input_items: list[dict[str, str]], max_tool_rounds: int = 8) -> Any:
+def _chat_with_function_bridge(
+    client: OpenAI,
+    model: str,
+    input_items: list[dict[str, str]],
+    max_tool_rounds: int = 8,
+) -> tuple[Any, list[str]]:
     server_url = _mcp_server_url()
     mcp_tools = _list_mcp_tools(server_url)
     if not mcp_tools:
@@ -328,6 +414,7 @@ def _chat_with_function_bridge(client: OpenAI, model: str, input_items: list[dic
     function_tools = _function_tools_from_mcp(mcp_tools)
     working_input = list(input_items)
     response = None
+    tool_text_outputs: list[str] = []
 
     for _ in range(max_tool_rounds):
         response = client.responses.create(
@@ -342,6 +429,7 @@ def _chat_with_function_bridge(client: OpenAI, model: str, input_items: list[dic
             break
 
         tool_results: list[dict[str, Any]] = []
+        round_text_outputs: list[str] = []
         for call in calls:
             name = getattr(call, "name", "")
             raw_args = getattr(call, "arguments", "") or "{}"
@@ -356,6 +444,10 @@ def _chat_with_function_bridge(client: OpenAI, model: str, input_items: list[dic
                 parsed_args = {}
 
             result = _call_mcp_tool(server_url=server_url, name=name, arguments=parsed_args)
+            answer_text = _tool_answer_text(name, result)
+            if answer_text:
+                round_text_outputs.append(answer_text)
+
             tool_results.append(
                 {
                     "name": name,
@@ -366,20 +458,28 @@ def _chat_with_function_bridge(client: OpenAI, model: str, input_items: list[dic
 
         if not tool_results:
             break
+        if round_text_outputs:
+            tool_text_outputs.extend(round_text_outputs)
 
+        message_content = (
+            "Use these MCP tool results to continue answering the user's request:\n"
+            f"{json.dumps(tool_results)}"
+        )
+        if round_text_outputs:
+            message_content += (
+                "\n\nThese text answers were written by MCP tools and should be used directly when relevant:\n"
+                + "\n\n".join(round_text_outputs)
+            )
         working_input.append(
             {
                 "role": "user",
-                "content": (
-                    "Use these MCP tool results to continue answering the user's request:\n"
-                    f"{json.dumps(tool_results)}"
-                ),
+                "content": message_content,
             }
         )
 
     if response is None:
         raise RuntimeError("No response received from model")
-    return response
+    return response, tool_text_outputs
 
 
 @app.get("/")
@@ -417,6 +517,7 @@ def chat() -> Any:
     history = session.get("history", [])
     history.append({"role": "user", "content": user_message})
 
+    tool_text_outputs: list[str] = []
     try:
         client, model = _get_client_and_model()
         configured_tool_mode = os.getenv("OPENAI_TOOL_MODE", "auto").strip().lower()
@@ -434,7 +535,7 @@ def chat() -> Any:
             if configured_tool_mode == "auto":
                 session["resolved_tool_mode"] = "mcp"
         elif tool_mode == "function":
-            response = _chat_with_function_bridge(client, model, input_items)
+            response, tool_text_outputs = _chat_with_function_bridge(client, model, input_items)
             if configured_tool_mode == "auto":
                 session["resolved_tool_mode"] = "function"
         else:
@@ -444,7 +545,7 @@ def chat() -> Any:
                     session["resolved_tool_mode"] = "mcp"
             except Exception as exc:
                 if _is_function_tools_only_error(exc):
-                    response = _chat_with_function_bridge(client, model, input_items)
+                    response, tool_text_outputs = _chat_with_function_bridge(client, model, input_items)
                     if configured_tool_mode == "auto":
                         session["resolved_tool_mode"] = "function"
                 else:
@@ -452,7 +553,11 @@ def chat() -> Any:
     except Exception as exc:
         return jsonify({"error": f"OpenAI request failed: {exc}"}), 500
 
-    reply = _extract_text(response) or "(No text response returned)"
+    reply = _extract_text(response).strip()
+    if not reply and tool_text_outputs:
+        reply = tool_text_outputs[-1]
+    if not reply:
+        reply = "(No text response returned)"
     history.append({"role": "assistant", "content": reply})
     session["history"] = history
 

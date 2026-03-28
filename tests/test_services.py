@@ -26,14 +26,17 @@ from acoustic_mcp.services import (
     list_files,
     overlap_add,
     peak,
+    read_text,
     read_mp3,
     read_wav,
     resample_poly,
     rfft,
     rms,
+    scalar_to_text,
     spectrogram,
     welch_psd,
     window_hann,
+    write_text,
     write_mp3,
     write_wav,
 )
@@ -335,6 +338,45 @@ class ServiceTests(unittest.TestCase):
         meta = json.loads(Path(str(out_array) + ".meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["tool"], "read_wav")
         self.assertEqual(meta["fs"], 16000.0)
+
+    def test_write_and_read_text(self) -> None:
+        answer_path = self.tmp_path / "answer.txt"
+        write_result = write_text(text="Maximum dB is 4.2 dB", out_ref=to_uri(answer_path))
+        self.assertTrue(write_result["ok"])
+        self.assertTrue(answer_path.exists())
+        self.assertEqual(answer_path.read_text(encoding="utf-8"), "Maximum dB is 4.2 dB")
+
+        read_result = read_text(in_ref=to_uri(answer_path), max_chars=1024)
+        self.assertTrue(read_result["ok"])
+        self.assertEqual(read_result["text"], "Maximum dB is 4.2 dB")
+        self.assertFalse(read_result["truncated"])
+
+        read_truncated = read_text(in_ref=to_uri(answer_path), max_chars=8)
+        self.assertTrue(read_truncated["ok"])
+        self.assertEqual(read_truncated["text"], "Maximum ")
+        self.assertTrue(read_truncated["truncated"])
+
+    def test_scalar_to_text(self) -> None:
+        scalar_path = self.tmp_path / "scalar.npy"
+        np.save(scalar_path, np.array([3.14159], dtype=np.float64))
+
+        answer_path = self.tmp_path / "scalar_answer.txt"
+        result = scalar_to_text(
+            x_ref=to_uri(scalar_path),
+            out_ref=to_uri(answer_path),
+            label="Maximum dB",
+            units="dB",
+            precision=2,
+        )
+        self.assertTrue(result["ok"])
+        self.assertAlmostEqual(float(result["value"]), 3.14159, places=5)
+        self.assertEqual(result["text"], "Maximum dB: 3.14 dB")
+        self.assertEqual(answer_path.read_text(encoding="utf-8"), "Maximum dB: 3.14 dB\n")
+
+        meta = json.loads(Path(str(answer_path) + ".meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["tool"], "scalar_to_text")
+        self.assertEqual(meta["format"], "text")
+        self.assertEqual(meta["value"], 3.14159)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required for MP3 tests")
     def test_write_and_read_mp3(self) -> None:

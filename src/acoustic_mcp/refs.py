@@ -10,6 +10,7 @@ import numpy as np
 from .errors import ToolError
 
 VERSION = "1.0.0-draft"
+TEXT_OUTPUT_SUFFIXES = {".txt", ".md"}
 
 
 def parse_file_uri(uri: str, field_name: str) -> ParseResult:
@@ -190,6 +191,68 @@ def write_file_result(
         "meta_ref": f"file://{meta_path}",
         "warnings": warnings or [],
     }
+
+
+def read_text_ref(in_ref: str, field_name: str, *, max_chars: int | None = None) -> tuple[str, bool]:
+    path = ref_to_path(in_ref, field_name, allow_fragment=False)
+    if not path.exists():
+        raise ToolError("E_REF_NOT_FOUND", f"{field_name} was not found", {"path": str(path)})
+    if not path.is_file():
+        raise ToolError("E_REF_INVALID", f"{field_name} must point to a file", {"path": str(path)})
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ToolError("E_REF_INVALID", f"{field_name} must be UTF-8 text", {"path": str(path)}) from exc
+    except Exception as exc:  # pragma: no cover - fallback
+        raise ToolError("E_REF_INVALID", f"Failed reading {field_name}", {"path": str(path)}) from exc
+
+    truncated = False
+    if max_chars is not None and max_chars >= 0 and len(text) > max_chars:
+        text = text[:max_chars]
+        truncated = True
+    return text, truncated
+
+
+def write_text_result(
+    *,
+    text: str,
+    out_ref: str,
+    tool: str,
+    warnings: list[str] | None = None,
+    extra_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    path = ref_to_path(out_ref, "out_ref", allow_fragment=False)
+    if path.suffix.lower() not in TEXT_OUTPUT_SUFFIXES:
+        raise ToolError(
+            "E_REF_INVALID",
+            "out_ref must end with .txt or .md",
+            {"path": str(path)},
+        )
+
+    text_value = str(text)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text_value, encoding="utf-8")
+    except Exception as exc:  # pragma: no cover - fallback
+        raise ToolError("E_REF_WRITE", "Failed to write text output", {"path": str(path)}) from exc
+
+    mime = "text/markdown" if path.suffix.lower() == ".md" else "text/plain"
+    return write_file_result(
+        out_ref=out_ref,
+        tool=tool,
+        axis_time=None,
+        units="text",
+        channels=[],
+        warnings=warnings,
+        extra_meta={
+            "format": "text",
+            "encoding": "utf-8",
+            "mime_type": mime,
+            "chars": len(text_value),
+            **(extra_meta or {}),
+        },
+    )
 
 
 def safe_error_payload(exc: Exception) -> dict[str, Any]:

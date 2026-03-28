@@ -68,6 +68,13 @@ All tools return:
 }
 ```
 
+### 4.4 TextRef Outputs
+Tools may also write UTF-8 text artifacts (for example final analysis answers) to:
+- `file:///abs/path/answer.txt`
+- `file:///abs/path/answer.md`
+
+These outputs still return the standard result shape with `out_ref` and `meta_ref`.
+
 Failure return:
 ```json
 {
@@ -145,6 +152,11 @@ These tools are required for initial usable acoustic workflows.
 ### Delay / Acoustics
 21. `gcc_phat`
 22. `rt60`
+
+### Utility / Interop
+23. `write_text`
+24. `read_text`
+25. `scalar_to_text`
 
 ## 8.2 P1 (Second Wave)
 1. `coherence`
@@ -516,4 +528,3 @@ Rules:
 5. Levels/features
 6. Acoustic specialty tools (`gcc_phat`, `rt60`)
 7. P1 expansion
-

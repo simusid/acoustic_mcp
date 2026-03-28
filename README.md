@@ -197,6 +197,9 @@ This repository now includes a minimal Python MCP server with the following impl
 - `read_mp3`
 - `write_mp3`
 - `list_files`
+- `write_text`
+- `read_text`
+- `scalar_to_text`
 
 Code location:
 - `src/acoustic_mcp/services.py` (tool logic + validation)
@@ -266,3 +269,4 @@ Then open: `http://127.0.0.1:5001`
 Compatibility note:
 - The Flask app does not rely on `previous_response_id` so it works with OpenAI-compatible backends (for example llama.cpp) that do not implement that field.
 - By default, only user turns are sent back in request history for maximum compatibility (`OPENAI_INCLUDE_ASSISTANT_HISTORY=0`). Set `OPENAI_INCLUDE_ASSISTANT_HISTORY=1` if your backend supports assistant-turn inputs reliably.
+- In function-bridge mode, if MCP tools write answer text (for example via `scalar_to_text` or `write_text`), the chat app reads that text artifact and feeds it back into the model context so final replies can use file-based analysis outputs.

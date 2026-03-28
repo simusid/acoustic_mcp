@@ -15,14 +15,17 @@ from .services import (
     list_files,
     overlap_add,
     peak,
+    read_text,
     read_mp3,
     read_wav,
     resample_poly,
     rfft,
     rms,
+    scalar_to_text,
     spectrogram,
     welch_psd,
     window_hann,
+    write_text,
     write_mp3,
     write_wav,
 )
@@ -237,6 +240,30 @@ def tool_write_mp3(
 def tool_list_files(directory_path: str, recursive: bool = False) -> dict:
     """List files contained in a directory path."""
     return list_files(directory_path=directory_path, recursive=recursive)
+
+
+@mcp.tool(name="write_text")
+def tool_write_text(text: str, out_ref: str) -> dict:
+    """Write UTF-8 text to a .txt or .md file reference."""
+    return write_text(text=text, out_ref=out_ref)
+
+
+@mcp.tool(name="read_text")
+def tool_read_text(in_ref: str, max_chars: int = 8192) -> dict:
+    """Read UTF-8 text from a text file reference."""
+    return read_text(in_ref=in_ref, max_chars=max_chars)
+
+
+@mcp.tool(name="scalar_to_text")
+def tool_scalar_to_text(
+    x_ref: str,
+    out_ref: str,
+    label: str | None = None,
+    units: str | None = None,
+    precision: int = 3,
+) -> dict:
+    """Render a scalar array value as text and write it to out_ref."""
+    return scalar_to_text(x_ref=x_ref, out_ref=out_ref, label=label, units=units, precision=precision)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,15 @@ import soundfile as sf
 from scipy import signal as spsig
 
 from .errors import ToolError
-from .refs import load_array, ref_to_path, safe_error_payload, write_array_result, write_file_result
+from .refs import (
+    load_array,
+    read_text_ref,
+    ref_to_path,
+    safe_error_payload,
+    write_array_result,
+    write_file_result,
+    write_text_result,
+)
 
 
 def _normalize_axis(axis: int, ndim: int) -> int:
@@ -167,6 +175,80 @@ def list_files(*, directory_path: str, recursive: bool = False) -> dict[str, Any
             "count": len(files),
             "warnings": [],
         }
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def write_text(*, text: str, out_ref: str) -> dict[str, Any]:
+    try:
+        payload = write_text_result(text=text, out_ref=out_ref, tool="write_text")
+        payload["text"] = str(text)
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def read_text(*, in_ref: str, max_chars: int = 8192) -> dict[str, Any]:
+    try:
+        max_chars_i = _validate_positive_int("max_chars", max_chars, 1)
+        text, truncated = read_text_ref(in_ref, "in_ref", max_chars=max_chars_i)
+        warnings: list[str] = []
+        if truncated:
+            warnings.append("text truncated to max_chars")
+        return {
+            "ok": True,
+            "in_ref": in_ref,
+            "text": text,
+            "truncated": truncated,
+            "warnings": warnings,
+        }
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def scalar_to_text(
+    *,
+    x_ref: str,
+    out_ref: str,
+    label: str | None = None,
+    units: str | None = None,
+    precision: int = 3,
+) -> dict[str, Any]:
+    try:
+        precision_i = _validate_positive_int("precision", precision, 0)
+        if precision_i > 12:
+            raise ToolError("E_PARAM_RANGE", "precision must be <= 12", {"precision": precision_i})
+
+        x, meta = load_array(x_ref, "x_ref")
+        if x.size != 1:
+            raise ToolError("E_SHAPE_MISMATCH", "x_ref must contain exactly one value", {"shape": list(x.shape), "size": int(x.size)})
+
+        scalar = np.asarray(x).reshape(-1)[0]
+        if np.iscomplexobj(scalar):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "scalar_to_text does not support complex values", {"dtype": str(x.dtype)})
+        value = float(scalar)
+
+        units_value = str(units) if units is not None else str(meta.get("units") or "")
+        units_suffix = f" {units_value}" if units_value and units_value != "normalized" else ""
+        label_prefix = f"{label}: " if label else ""
+        text = f"{label_prefix}{value:.{precision_i}f}{units_suffix}"
+
+        payload = write_text_result(
+            text=text + "\n",
+            out_ref=out_ref,
+            tool="scalar_to_text",
+            extra_meta={
+                "source_ref": x_ref,
+                "value": value,
+                "precision": precision_i,
+                "label": label,
+                "source_units": meta.get("units"),
+                "rendered_units": units_value or None,
+            },
+        )
+        payload["text"] = text
+        payload["value"] = value
+        return payload
     except Exception as exc:
         return safe_error_payload(exc)
 
