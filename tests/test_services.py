@@ -24,9 +24,12 @@ from acoustic_mcp.services import (
     fir_apply,
     freq_to_bin,
     frame,
+    gcc_phat,
     iir_apply,
     irfft,
+    istft,
     list_files,
+    log_mel_spectrogram,
     overlap_add,
     peak,
     peak_to_peak,
@@ -39,7 +42,9 @@ from acoustic_mcp.services import (
     rms,
     sample_to_time,
     scalar_to_text,
+    spl,
     spectrogram,
+    stft,
     time_to_sample,
     time_vector,
     welch_psd,
@@ -237,6 +242,110 @@ class ServiceTests(unittest.TestCase):
         psd = np.load(psd_path)
         self.assertEqual(psd.shape[-1], 129)
         self.assertTrue(np.all(psd >= 0))
+
+    def test_stft_and_istft_roundtrip(self) -> None:
+        fs = 16000.0
+        x = np.random.default_rng(7).standard_normal(4096).astype(np.float64)
+        x_path = self.tmp_path / "x_stft.npy"
+        np.save(x_path, x)
+
+        stft_out = self.tmp_path / "stft.npy"
+        istft_out = self.tmp_path / "istft.npy"
+
+        stft_result = stft(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(stft_out),
+            fs=fs,
+            frame_len=256,
+            hop_len=64,
+            n_fft=256,
+            window="hann",
+            center=True,
+            pad_mode="reflect",
+        )
+        self.assertTrue(stft_result["ok"])
+
+        X = np.load(stft_out)
+        self.assertEqual(X.shape[-2], 129)
+        self.assertGreater(X.shape[-1], 0)
+
+        istft_result = istft(
+            X_ref=to_uri(stft_out),
+            out_ref=to_uri(istft_out),
+            fs=fs,
+            frame_len=256,
+            hop_len=64,
+            n_fft=256,
+            window="hann",
+            center=True,
+            length=x.shape[-1],
+        )
+        self.assertTrue(istft_result["ok"])
+
+        x_hat = np.load(istft_out)
+        noise = np.linalg.norm(x - x_hat)
+        snr_db = 20.0 * np.log10(np.linalg.norm(x) / max(noise, 1e-15))
+        self.assertGreaterEqual(snr_db, 60.0)
+
+    def test_spl_and_log_mel_spectrogram(self) -> None:
+        pressure = np.full(512, 2e-4, dtype=np.float64)
+        pressure_path = self.tmp_path / "pressure.npy"
+        np.save(pressure_path, pressure)
+        write_meta(pressure_path, fs=8000.0, units="Pa")
+
+        spl_out = self.tmp_path / "spl.npy"
+        spl_result = spl(x_ref=to_uri(pressure_path), out_ref=to_uri(spl_out), ref_pa=2e-5, weighting="Z")
+        self.assertTrue(spl_result["ok"])
+        self.assertAlmostEqual(float(np.load(spl_out)), 20.0, places=5)
+
+        fs = 8000.0
+        t = np.arange(0, 1024, dtype=np.float64) / fs
+        x = np.sin(2 * np.pi * 440.0 * t).astype(np.float64)
+        x_path = self.tmp_path / "x_logmel.npy"
+        np.save(x_path, x)
+
+        logmel_out = self.tmp_path / "logmel.npy"
+        logmel_result = log_mel_spectrogram(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(logmel_out),
+            fs=fs,
+            n_mels=32,
+            frame_len=128,
+            hop_len=32,
+            fmin=0.0,
+            fmax=fs / 2.0,
+        )
+        self.assertTrue(logmel_result["ok"])
+
+        logmel = np.load(logmel_out)
+        self.assertEqual(logmel.shape[-2], 32)
+        self.assertGreater(logmel.shape[-1], 0)
+        self.assertTrue(np.all(np.isfinite(logmel)))
+
+    def test_gcc_phat_estimates_delay(self) -> None:
+        fs = 8000.0
+        delay_samples = 3
+        x = np.zeros(256, dtype=np.float64)
+        y = np.zeros(256, dtype=np.float64)
+        x[40] = 1.0
+        y[40 + delay_samples] = 1.0
+
+        x_path = self.tmp_path / "x_gcc.npy"
+        y_path = self.tmp_path / "y_gcc.npy"
+        np.save(x_path, x)
+        np.save(y_path, y)
+
+        gcc_out = self.tmp_path / "gcc.npy"
+        gcc_result = gcc_phat(
+            x_ref=to_uri(x_path),
+            y_ref=to_uri(y_path),
+            out_ref=to_uri(gcc_out),
+            fs=fs,
+            interp=1,
+        )
+        self.assertTrue(gcc_result["ok"])
+        self.assertGreater(np.load(gcc_out).shape[-1], 0)
+        self.assertAlmostEqual(abs(float(gcc_result["tau_seconds"])), delay_samples / fs, places=8)
 
     def test_fir_apply_and_iir_apply(self) -> None:
         x = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)

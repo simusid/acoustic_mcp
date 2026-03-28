@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
+import warnings
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -83,8 +84,22 @@ def _resolve_fs(explicit_fs: float | None, meta: dict[str, Any]) -> float:
     return fs_float
 
 
+def _validate_nonnegative_float(name: str, value: float) -> float:
+    try:
+        value_f = float(value)
+    except Exception as exc:
+        raise ToolError("E_PARAM_RANGE", f"{name} must be numeric", {name: value}) from exc
+    if value_f < 0:
+        raise ToolError("E_PARAM_RANGE", f"{name} must be >= 0", {name: value_f})
+    return value_f
+
+
 def _uri_from_path(path: Path) -> str:
     return f"file://{path}"
+
+
+def _pad_width_last(ndim: int, left: int, right: int) -> list[tuple[int, int]]:
+    return [(0, 0)] * (ndim - 1) + [(left, right)]
 
 
 def _to_time_last(data: np.ndarray, mono: bool) -> np.ndarray:
@@ -160,6 +175,216 @@ def _coerce_directory_path(value: str | PathLike[str]) -> Path:
     if not path.is_dir():
         raise ToolError("E_REF_INVALID", "directory_path must be a directory", {"path": str(path)})
     return path
+
+
+def _window_vector(window: str | tuple[str, float], frame_len: int) -> np.ndarray:
+    try:
+        return np.asarray(spsig.get_window(window, frame_len, fftbins=True), dtype=np.float64)
+    except Exception as exc:
+        raise ToolError("E_PARAM_RANGE", "unsupported window specification", {"window": window, "frame_len": frame_len}) from exc
+
+
+def _stft_core(
+    x: np.ndarray,
+    *,
+    fs: float,
+    frame_len: int,
+    hop_len: int,
+    n_fft: int | None = None,
+    window: str | tuple[str, float] = "hann",
+    center: bool = True,
+    pad_mode: str = "reflect",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    frame_len_i = _validate_positive_int("frame_len", frame_len, 1)
+    hop_len_i = _validate_positive_int("hop_len", hop_len, 1)
+    if hop_len_i > frame_len_i:
+        raise ToolError("E_PARAM_RANGE", "hop_len must be <= frame_len", {"hop_len": hop_len_i, "frame_len": frame_len_i})
+
+    n_fft_i = frame_len_i if n_fft is None else _validate_positive_int("n_fft", n_fft, 1)
+    if n_fft_i < frame_len_i:
+        raise ToolError("E_PARAM_RANGE", "n_fft must be >= frame_len", {"n_fft": n_fft_i, "frame_len": frame_len_i})
+
+    if np.iscomplexobj(x):
+        raise ToolError("E_DTYPE_UNSUPPORTED", "stft input must be real-valued", {"dtype": str(x.dtype)})
+
+    window_vec = _window_vector(window, frame_len_i)
+    x_work = np.asarray(x)
+    pad_width = frame_len_i // 2 if center else 0
+    if pad_width > 0:
+        try:
+            x_work = np.pad(x_work, _pad_width_last(x_work.ndim, pad_width, pad_width), mode=pad_mode)
+        except ValueError as exc:
+            raise ToolError("E_PARAM_RANGE", "Invalid stft pad_mode", {"pad_mode": pad_mode}) from exc
+
+    if x_work.shape[-1] < frame_len_i:
+        x_work = np.pad(x_work, _pad_width_last(x_work.ndim, 0, frame_len_i - x_work.shape[-1]), mode="constant")
+
+    try:
+        freqs_hz, times_s, zxx = spsig.stft(
+            x_work,
+            fs=fs,
+            window=window_vec,
+            nperseg=frame_len_i,
+            noverlap=frame_len_i - hop_len_i,
+            nfft=n_fft_i,
+            detrend=False,
+            return_onesided=True,
+            boundary=None,
+            padded=False,
+            axis=-1,
+        )
+    except ValueError as exc:
+        raise ToolError("E_PARAM_RANGE", "Invalid stft configuration", {"message": str(exc)}) from exc
+
+    if pad_width > 0:
+        times_s = times_s - (pad_width / fs)
+
+    out_dtype = np.complex64 if x.dtype == np.float32 else np.complex128
+    return np.asarray(zxx, dtype=out_dtype), np.asarray(freqs_hz, dtype=np.float64), np.asarray(times_s, dtype=np.float64)
+
+
+def _istft_core(
+    X: np.ndarray,
+    *,
+    fs: float,
+    frame_len: int,
+    hop_len: int,
+    n_fft: int | None = None,
+    window: str | tuple[str, float] = "hann",
+    center: bool = True,
+    length: int | None = None,
+) -> np.ndarray:
+    frame_len_i = _validate_positive_int("frame_len", frame_len, 1)
+    hop_len_i = _validate_positive_int("hop_len", hop_len, 1)
+    if hop_len_i > frame_len_i:
+        raise ToolError("E_PARAM_RANGE", "hop_len must be <= frame_len", {"hop_len": hop_len_i, "frame_len": frame_len_i})
+
+    n_fft_i = frame_len_i if n_fft is None else _validate_positive_int("n_fft", n_fft, 1)
+    if n_fft_i < frame_len_i:
+        raise ToolError("E_PARAM_RANGE", "n_fft must be >= frame_len", {"n_fft": n_fft_i, "frame_len": frame_len_i})
+
+    if not np.iscomplexobj(X):
+        raise ToolError("E_DTYPE_UNSUPPORTED", "istft input must be complex-valued", {"dtype": str(X.dtype)})
+    if X.ndim < 2:
+        raise ToolError("E_SHAPE_MISMATCH", "X_ref must have at least frequency and time dimensions", {"shape": list(X.shape)})
+
+    window_vec = _window_vector(window, frame_len_i)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        try:
+            _, x = spsig.istft(
+                X,
+                fs=fs,
+                window=window_vec,
+                nperseg=frame_len_i,
+                noverlap=frame_len_i - hop_len_i,
+                nfft=n_fft_i,
+                input_onesided=True,
+                boundary=False,
+                time_axis=-1,
+                freq_axis=-2,
+            )
+        except ValueError as exc:
+            raise ToolError("E_PARAM_RANGE", "Invalid istft configuration", {"message": str(exc)}) from exc
+
+    x = np.asarray(x, dtype=np.float32 if X.dtype == np.complex64 else np.float64)
+    pad_width = frame_len_i // 2 if center else 0
+    if pad_width > 0:
+        if x.shape[-1] > (2 * pad_width):
+            x = x[..., pad_width:-pad_width]
+        else:
+            x = x[..., 0:0]
+
+    if length is not None:
+        length_i = _validate_positive_int("length", length, 1)
+        if x.shape[-1] > length_i:
+            x = x[..., :length_i]
+        elif x.shape[-1] < length_i:
+            x = np.pad(x, _pad_width_last(x.ndim, 0, length_i - x.shape[-1]), mode="constant")
+
+    return x
+
+
+def _hz_to_mel(freq_hz: np.ndarray | float) -> np.ndarray:
+    freq = np.asarray(freq_hz, dtype=np.float64)
+    return 2595.0 * np.log10(1.0 + (freq / 700.0))
+
+
+def _mel_to_hz(mel: np.ndarray | float) -> np.ndarray:
+    mel_v = np.asarray(mel, dtype=np.float64)
+    return 700.0 * (10.0 ** (mel_v / 2595.0) - 1.0)
+
+
+def _mel_filter_bank(*, fs: float, n_fft: int, n_mels: int, fmin: float, fmax: float) -> np.ndarray:
+    n_mels_i = _validate_positive_int("n_mels", n_mels, 1)
+    fmin_v = _validate_nonnegative_float("fmin", fmin)
+    fmax_v = float(fs / 2.0) if fmax is None else _validate_nonnegative_float("fmax", fmax)
+    if fmin_v >= fmax_v:
+        raise ToolError("E_PARAM_RANGE", "fmin must be < fmax", {"fmin": fmin_v, "fmax": fmax_v})
+    if fmax_v > (fs / 2.0):
+        raise ToolError("E_PARAM_RANGE", "fmax must be <= fs/2", {"fmax": fmax_v, "fs": fs})
+
+    mel_edges = np.linspace(_hz_to_mel(fmin_v), _hz_to_mel(fmax_v), n_mels_i + 2, dtype=np.float64)
+    hz_edges = _mel_to_hz(mel_edges)
+    fft_freqs = np.fft.rfftfreq(n_fft, d=1.0 / fs)
+    filter_bank = np.zeros((n_mels_i, fft_freqs.shape[0]), dtype=np.float64)
+
+    for idx in range(n_mels_i):
+        left = hz_edges[idx]
+        center = hz_edges[idx + 1]
+        right = hz_edges[idx + 2]
+        if not (left < center < right):
+            continue
+
+        rise = (fft_freqs - left) / max(center - left, np.finfo(np.float64).eps)
+        fall = (right - fft_freqs) / max(right - center, np.finfo(np.float64).eps)
+        tri = np.maximum(0.0, np.minimum(rise, fall))
+        filter_bank[idx] = tri * (2.0 / max(right - left, np.finfo(np.float64).eps))
+
+    if not np.any(filter_bank > 0):
+        raise ToolError("E_PARAM_RANGE", "mel filter bank is empty for this configuration", {"n_mels": n_mels_i, "fmin": fmin_v, "fmax": fmax_v, "n_fft": n_fft})
+
+    return filter_bank
+
+
+def _weighting_gain(freqs_hz: np.ndarray, weighting: str) -> np.ndarray:
+    weighting_u = weighting.upper()
+    freq = np.asarray(freqs_hz, dtype=np.float64)
+    gain = np.ones_like(freq, dtype=np.float64)
+    if weighting_u == "Z":
+        return gain
+
+    f = np.maximum(freq, np.finfo(np.float64).tiny)
+    f2 = f * f
+    if weighting_u == "A":
+        ra = (
+            (12194.0**2) * (f2**2)
+            / (
+                (f2 + 20.6**2)
+                * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2))
+                * (f2 + 12194.0**2)
+            )
+        )
+        gain = 10.0 ** ((20.0 * np.log10(np.maximum(ra, np.finfo(np.float64).tiny)) + 2.0) / 20.0)
+    elif weighting_u == "C":
+        rc = ((12194.0**2) * f2) / ((f2 + 20.6**2) * (f2 + 12194.0**2))
+        gain = 10.0 ** ((20.0 * np.log10(np.maximum(rc, np.finfo(np.float64).tiny)) + 0.06) / 20.0)
+    else:
+        raise ToolError("E_PARAM_RANGE", "weighting must be A|C|Z", {"weighting": weighting})
+
+    gain = np.asarray(gain, dtype=np.float64)
+    gain[freq <= 0.0] = 0.0
+    return gain
+
+
+def _apply_frequency_weighting(x: np.ndarray, *, fs: float, weighting: str) -> np.ndarray:
+    x_arr = np.asarray(x, dtype=np.float64)
+    n = x_arr.shape[-1]
+    X = np.fft.rfft(x_arr, axis=-1)
+    gains = _weighting_gain(np.fft.rfftfreq(n, d=1.0 / fs), weighting)
+    shape = (1,) * (X.ndim - 1) + (gains.shape[0],)
+    weighted = np.fft.irfft(X * gains.reshape(shape), n=n, axis=-1)
+    return np.asarray(weighted, dtype=np.float64)
 
 
 def list_files(*, directory_path: str, recursive: bool = False) -> dict[str, Any]:
@@ -609,6 +834,85 @@ def overlap_add(
         return safe_error_payload(exc)
 
 
+def stft(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    frame_len: int,
+    hop_len: int,
+    n_fft: int | None = None,
+    window: str = "hann",
+    center: bool = True,
+    pad_mode: str = "reflect",
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(x, axis_time, -1)
+        fs_val = _resolve_fs(fs, {})
+        X, _, _ = _stft_core(
+            x_time_last,
+            fs=fs_val,
+            frame_len=frame_len,
+            hop_len=hop_len,
+            n_fft=n_fft,
+            window=window,
+            center=bool(center),
+            pad_mode=pad_mode,
+        )
+        return write_array_result(
+            array=X,
+            out_ref=out_ref,
+            tool="stft",
+            fs=fs_val,
+            axis_time=-1,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def istft(
+    *,
+    X_ref: str,
+    out_ref: str,
+    fs: float,
+    frame_len: int,
+    hop_len: int,
+    n_fft: int | None = None,
+    window: str = "hann",
+    center: bool = True,
+    length: int | None = None,
+) -> dict[str, Any]:
+    try:
+        X, meta = load_array(X_ref, "X_ref")
+        fs_val = _resolve_fs(fs, {})
+        x = _istft_core(
+            X,
+            fs=fs_val,
+            frame_len=frame_len,
+            hop_len=hop_len,
+            n_fft=n_fft,
+            window=window,
+            center=bool(center),
+            length=length,
+        )
+        return write_array_result(
+            array=x,
+            out_ref=out_ref,
+            tool="istft",
+            fs=fs_val,
+            axis_time=-1,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def spectrogram(
     *,
     x_ref: str,
@@ -705,6 +1009,102 @@ def welch_psd(
         )
     except ValueError as exc:
         return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid Welch configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def spl(
+    *,
+    x_ref: str,
+    out_ref: str,
+    ref_pa: float = 2e-5,
+    axis: int = -1,
+    weighting: str = "Z",
+) -> dict[str, Any]:
+    try:
+        if ref_pa <= 0:
+            raise ToolError("E_PARAM_RANGE", "ref_pa must be > 0", {"ref_pa": ref_pa})
+
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "spl input must be real-valued", {"dtype": str(x.dtype)})
+
+        axis_n = _normalize_axis(axis, x.ndim)
+        weighting_u = str(weighting).upper()
+        if weighting_u not in {"A", "C", "Z"}:
+            raise ToolError("E_PARAM_RANGE", "weighting must be A|C|Z", {"weighting": weighting})
+
+        x_time_last = np.moveaxis(x, axis_n, -1)
+        if weighting_u == "Z":
+            x_weighted = np.asarray(x_time_last, dtype=np.float64)
+        else:
+            fs_val = _resolve_fs(None, meta)
+            x_weighted = _apply_frequency_weighting(x_time_last, fs=fs_val, weighting=weighting_u)
+
+        rms_values = np.sqrt(np.mean(np.square(x_weighted), axis=-1))
+        spl_values = 20.0 * np.log10(np.maximum(rms_values, np.finfo(np.float64).tiny) / ref_pa)
+        axis_time = _reduced_axis_time(meta.get("axis_time", -1), axis_n, False, x.ndim)
+        return write_array_result(
+            array=np.asarray(spl_values, dtype=np.float64),
+            out_ref=out_ref,
+            tool="spl",
+            fs=meta.get("fs"),
+            axis_time=axis_time,
+            units=f"dB SPL ({weighting_u})",
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def log_mel_spectrogram(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    n_mels: int,
+    frame_len: int,
+    hop_len: int,
+    fmin: float = 0.0,
+    fmax: float | None = None,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(x, axis_time, -1)
+        fs_val = _resolve_fs(fs, {})
+
+        X, _, _ = _stft_core(
+            x_time_last,
+            fs=fs_val,
+            frame_len=frame_len,
+            hop_len=hop_len,
+            n_fft=frame_len,
+            window="hann",
+            center=True,
+            pad_mode="reflect",
+        )
+        power_spec = np.abs(X).astype(np.float64, copy=False) ** 2.0
+        mel_filters = _mel_filter_bank(
+            fs=fs_val,
+            n_fft=_validate_positive_int("frame_len", frame_len, 1),
+            n_mels=n_mels,
+            fmin=fmin,
+            fmax=float(fs_val / 2.0) if fmax is None else fmax,
+        )
+        mel_power = np.einsum("...ft,mf->...mt", power_spec, mel_filters, optimize=True)
+        log_mel = np.log(np.maximum(mel_power, np.finfo(np.float64).tiny))
+
+        return write_array_result(
+            array=np.asarray(log_mel, dtype=np.float64),
+            out_ref=out_ref,
+            tool="log_mel_spectrogram",
+            fs=fs_val,
+            axis_time=-1,
+            units="log-mel-power",
+            channels=meta.get("channels", "mono"),
+        )
     except Exception as exc:
         return safe_error_payload(exc)
 
@@ -971,6 +1371,70 @@ def db_amplitude(*, x_ref: str, out_ref: str, ref: float = 1.0, amin: float = 1e
             units="dB",
             channels=meta.get("channels", "mono"),
         )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def gcc_phat(
+    *,
+    x_ref: str,
+    y_ref: str,
+    out_ref: str,
+    fs: float,
+    max_tau: float | None = None,
+    interp: int = 1,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        y, _ = load_array(y_ref, "y_ref")
+        if np.iscomplexobj(x) or np.iscomplexobj(y):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "gcc_phat inputs must be real-valued", {"x_dtype": str(x.dtype), "y_dtype": str(y.dtype)})
+        if x.ndim != y.ndim or x.shape[:-1] != y.shape[:-1]:
+            raise ToolError("E_SHAPE_MISMATCH", "x_ref and y_ref must match on non-time axes", {"x_shape": list(x.shape), "y_shape": list(y.shape)})
+
+        fs_val = _resolve_fs(fs, {})
+        interp_i = _validate_positive_int("interp", interp, 1)
+        if max_tau is not None:
+            max_tau_v = _validate_nonnegative_float("max_tau", max_tau)
+        else:
+            max_tau_v = None
+
+        n_x = x.shape[-1]
+        n_y = y.shape[-1]
+        n = n_x + n_y
+        n_fft = 1 << int(np.ceil(np.log2(max(n, 2))))
+
+        X = np.fft.rfft(np.asarray(x, dtype=np.float64), n=n_fft, axis=-1)
+        Y = np.fft.rfft(np.asarray(y, dtype=np.float64), n=n_fft, axis=-1)
+        cross_power = X * np.conj(Y)
+        cross_power /= np.maximum(np.abs(cross_power), np.finfo(np.float64).tiny)
+
+        cc = np.fft.irfft(cross_power, n=interp_i * n_fft, axis=-1)
+        max_shift = int(interp_i * n_fft // 2)
+        if max_tau_v is not None:
+            max_shift = min(max_shift, int(np.floor(interp_i * fs_val * max_tau_v)))
+
+        cc = np.concatenate((cc[..., -max_shift:], cc[..., : max_shift + 1]), axis=-1)
+        peak_index = np.argmax(np.abs(cc), axis=-1)
+        shift = peak_index.astype(np.int64) - max_shift
+        tau_seconds = shift.astype(np.float64) / (interp_i * fs_val)
+
+        payload = write_array_result(
+            array=np.asarray(cc, dtype=np.float64),
+            out_ref=out_ref,
+            tool="gcc_phat",
+            fs=fs_val,
+            axis_time=-1,
+            units="correlation",
+            channels=meta.get("channels", "mono"),
+        )
+        if np.ndim(tau_seconds) == 0:
+            payload["tau_seconds"] = float(tau_seconds)
+            payload["peak_index"] = int(peak_index)
+        else:
+            payload["tau_seconds"] = np.asarray(tau_seconds, dtype=np.float64).tolist()
+            payload["peak_index"] = np.asarray(peak_index, dtype=np.int64).tolist()
+        return payload
     except Exception as exc:
         return safe_error_payload(exc)
 

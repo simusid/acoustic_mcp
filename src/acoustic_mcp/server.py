@@ -13,9 +13,12 @@ from .services import (
     fir_apply,
     freq_to_bin,
     frame,
+    gcc_phat,
     iir_apply,
     irfft,
+    istft,
     list_files,
+    log_mel_spectrogram,
     overlap_add,
     peak,
     peak_to_peak,
@@ -28,7 +31,9 @@ from .services import (
     rms,
     sample_to_time,
     scalar_to_text,
+    spl,
     spectrogram,
+    stft,
     time_to_sample,
     time_vector,
     welch_psd,
@@ -145,6 +150,58 @@ def tool_overlap_add(
         hop_len=hop_len,
         axis_frame=axis_frame,
         axis_sample=axis_sample,
+        length=length,
+    )
+
+
+@mcp.tool(name="stft")
+def tool_stft(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    frame_len: int,
+    hop_len: int,
+    n_fft: int | None = None,
+    window: str = "hann",
+    center: bool = True,
+    pad_mode: str = "reflect",
+) -> dict:
+    """Compute a complex short-time Fourier transform."""
+    return stft(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        frame_len=frame_len,
+        hop_len=hop_len,
+        n_fft=n_fft,
+        window=window,
+        center=center,
+        pad_mode=pad_mode,
+    )
+
+
+@mcp.tool(name="istft")
+def tool_istft(
+    X_ref: str,
+    out_ref: str,
+    fs: float,
+    frame_len: int,
+    hop_len: int,
+    n_fft: int | None = None,
+    window: str = "hann",
+    center: bool = True,
+    length: int | None = None,
+) -> dict:
+    """Invert a complex short-time Fourier transform."""
+    return istft(
+        X_ref=X_ref,
+        out_ref=out_ref,
+        fs=fs,
+        frame_len=frame_len,
+        hop_len=hop_len,
+        n_fft=n_fft,
+        window=window,
+        center=center,
         length=length,
     )
 
@@ -268,6 +325,49 @@ def tool_clip(x_ref: str, out_ref: str, lo: float, hi: float) -> dict:
 def tool_db_amplitude(x_ref: str, out_ref: str, ref: float = 1.0, amin: float = 1e-12) -> dict:
     """Convert amplitude values to dB scale."""
     return db_amplitude(x_ref=x_ref, out_ref=out_ref, ref=ref, amin=amin)
+
+
+@mcp.tool(name="spl")
+def tool_spl(x_ref: str, out_ref: str, ref_pa: float = 2e-5, axis: int = -1, weighting: str = "Z") -> dict:
+    """Compute sound pressure level from a pressure waveform."""
+    return spl(x_ref=x_ref, out_ref=out_ref, ref_pa=ref_pa, axis=axis, weighting=weighting)
+
+
+@mcp.tool(name="log_mel_spectrogram")
+def tool_log_mel_spectrogram(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    n_mels: int,
+    frame_len: int,
+    hop_len: int,
+    fmin: float = 0.0,
+    fmax: float | None = None,
+) -> dict:
+    """Compute a log-mel spectrogram."""
+    return log_mel_spectrogram(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        n_mels=n_mels,
+        frame_len=frame_len,
+        hop_len=hop_len,
+        fmin=fmin,
+        fmax=fmax,
+    )
+
+
+@mcp.tool(name="gcc_phat")
+def tool_gcc_phat(
+    x_ref: str,
+    y_ref: str,
+    out_ref: str,
+    fs: float,
+    max_tau: float | None = None,
+    interp: int = 1,
+) -> dict:
+    """Estimate delay using generalized cross-correlation with PHAT weighting."""
+    return gcc_phat(x_ref=x_ref, y_ref=y_ref, out_ref=out_ref, fs=fs, max_tau=max_tau, interp=interp)
 
 
 @mcp.tool(name="read_wav")
