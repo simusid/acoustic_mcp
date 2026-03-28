@@ -297,11 +297,14 @@ def _response_function_calls(response: Any) -> list[Any]:
 
 
 def _history_to_input(history: list[dict[str, str]]) -> list[dict[str, str]]:
+    include_assistant_history = os.getenv("OPENAI_INCLUDE_ASSISTANT_HISTORY", "0").strip() == "1"
     items: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
     for message in history:
         role = str(message.get("role", "")).strip().lower()
         content = message.get("content", "")
-        if role in {"user", "assistant"} and isinstance(content, str) and content:
+        if role == "user" and isinstance(content, str) and content:
+            items.append({"role": role, "content": content})
+        elif include_assistant_history and role == "assistant" and isinstance(content, str) and content:
             items.append({"role": role, "content": content})
     return items
 

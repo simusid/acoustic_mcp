@@ -254,3 +254,4 @@ Then open: `http://127.0.0.1:5001`
 
 Compatibility note:
 - The Flask app does not rely on `previous_response_id` so it works with OpenAI-compatible backends (for example llama.cpp) that do not implement that field.
+- By default, only user turns are sent back in request history for maximum compatibility (`OPENAI_INCLUDE_ASSISTANT_HISTORY=0`). Set `OPENAI_INCLUDE_ASSISTANT_HISTORY=1` if your backend supports assistant-turn inputs reliably.
