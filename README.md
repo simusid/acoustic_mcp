@@ -1,6 +1,8 @@
 # Acoustic MCP
 Collection of MCP services for foundational and advanced acoustic signal processing.
 
+Primary implementation contract: `API_SPEC.md`.
+
 ## Architecture
 These services are designed for LLM tool use, so context size and deterministic behavior are first-class requirements.
 
