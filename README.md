@@ -178,7 +178,17 @@ These are high-value extensions once V1 contracts and tests are stable.
 This repository now includes a minimal Python MCP server with the following implemented services:
 
 - `fftfreq`
+- `rfft`
+- `irfft`
 - `window_hann`
+- `frame`
+- `overlap_add`
+- `spectrogram`
+- `welch_psd`
+- `fir_apply`
+- `iir_apply`
+- `resample_poly`
+- `decimate`
 - `rms`
 - `peak`
 - `db_amplitude`

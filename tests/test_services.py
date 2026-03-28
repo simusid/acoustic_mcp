@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+from scipy import signal as spsig
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -16,12 +17,22 @@ if str(SRC) not in sys.path:
 
 from acoustic_mcp.services import (
     db_amplitude,
+    decimate,
     fftfreq,
+    fir_apply,
+    frame,
+    iir_apply,
+    irfft,
     list_files,
+    overlap_add,
     peak,
     read_mp3,
     read_wav,
+    resample_poly,
+    rfft,
     rms,
+    spectrogram,
+    welch_psd,
     window_hann,
     write_mp3,
     write_wav,
@@ -30,6 +41,21 @@ from acoustic_mcp.services import (
 
 def to_uri(path: Path) -> str:
     return f"file://{path}"
+
+
+def write_meta(path: Path, **overrides: object) -> None:
+    meta = {
+        "fs": None,
+        "shape": list(np.load(path).shape),
+        "dtype": str(np.load(path).dtype),
+        "axis_time": -1,
+        "units": "normalized",
+        "channels": "mono",
+        "tool": "test",
+        "version": "1.0.0-draft",
+    }
+    meta.update(overrides)
+    Path(str(path) + ".meta.json").write_text(json.dumps(meta), encoding="utf-8")
 
 
 class ServiceTests(unittest.TestCase):
@@ -45,6 +71,23 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["freq_hz"], [0.0, 1.0, 2.0, 3.0, -4.0, -3.0, -2.0, -1.0])
 
+    def test_rfft_irfft_roundtrip(self) -> None:
+        x = np.random.default_rng(0).standard_normal(256).astype(np.float32)
+        x_path = self.tmp_path / "x.npy"
+        np.save(x_path, x)
+
+        X_path = self.tmp_path / "X.npy"
+        x_hat_path = self.tmp_path / "x_hat.npy"
+
+        rfft_result = rfft(x_ref=to_uri(x_path), out_ref=to_uri(X_path), n=None, axis=-1, norm="backward")
+        self.assertTrue(rfft_result["ok"])
+
+        irfft_result = irfft(X_ref=to_uri(X_path), out_ref=to_uri(x_hat_path), n=x.shape[-1], axis=-1, norm="backward")
+        self.assertTrue(irfft_result["ok"])
+
+        x_hat = np.load(x_hat_path)
+        self.assertTrue(np.allclose(x, x_hat, atol=1e-6))
+
     def test_window_hann_writes_array_and_meta(self) -> None:
         out = self.tmp_path / "window.npy"
         result = window_hann(n=8, out_ref=to_uri(out), periodic=False)
@@ -58,6 +101,144 @@ class ServiceTests(unittest.TestCase):
         meta = json.loads(Path(str(out) + ".meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["tool"], "window_hann")
         self.assertEqual(meta["shape"], [8])
+
+    def test_frame_and_overlap_add(self) -> None:
+        x = np.arange(12, dtype=np.float32)
+        x_path = self.tmp_path / "x_frame.npy"
+        np.save(x_path, x)
+
+        frames_path = self.tmp_path / "frames.npy"
+        y_path = self.tmp_path / "y.npy"
+
+        frame_result = frame(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(frames_path),
+            frame_len=4,
+            hop_len=4,
+            axis=-1,
+            pad=False,
+        )
+        self.assertTrue(frame_result["ok"])
+        frames = np.load(frames_path)
+        self.assertEqual(frames.shape, (3, 4))
+
+        ola_result = overlap_add(
+            frames_ref=to_uri(frames_path),
+            out_ref=to_uri(y_path),
+            hop_len=4,
+            axis_frame=-2,
+            axis_sample=-1,
+            length=12,
+        )
+        self.assertTrue(ola_result["ok"])
+        y = np.load(y_path)
+        self.assertTrue(np.allclose(y, x, atol=1e-6))
+
+    def test_spectrogram_and_welch_psd(self) -> None:
+        fs = 16000.0
+        t = np.arange(0, 1024, dtype=np.float64) / fs
+        x = np.sin(2 * np.pi * 440.0 * t).astype(np.float64)
+        x_path = self.tmp_path / "x_spec.npy"
+        np.save(x_path, x)
+
+        spec_path = self.tmp_path / "spec.npy"
+        psd_path = self.tmp_path / "psd.npy"
+
+        spec_result = spectrogram(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(spec_path),
+            fs=fs,
+            frame_len=256,
+            hop_len=128,
+            n_fft=256,
+            power=2.0,
+        )
+        self.assertTrue(spec_result["ok"])
+        spec = np.load(spec_path)
+        self.assertEqual(spec.shape[-2], 129)
+        self.assertEqual(spec.shape[-1], 7)
+
+        psd_result = welch_psd(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(psd_path),
+            fs=fs,
+            nperseg=256,
+            noverlap=128,
+            scaling="density",
+        )
+        self.assertTrue(psd_result["ok"])
+        psd = np.load(psd_path)
+        self.assertEqual(psd.shape[-1], 129)
+        self.assertTrue(np.all(psd >= 0))
+
+    def test_fir_apply_and_iir_apply(self) -> None:
+        x = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        h = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+        b = np.array([1.0], dtype=np.float64)
+        a = np.array([1.0, -0.5], dtype=np.float64)
+
+        x_path = self.tmp_path / "x_filter.npy"
+        h_path = self.tmp_path / "h.npy"
+        b_path = self.tmp_path / "b.npy"
+        a_path = self.tmp_path / "a.npy"
+        np.save(x_path, x)
+        np.save(h_path, h)
+        np.save(b_path, b)
+        np.save(a_path, a)
+
+        fir_out = self.tmp_path / "fir.npy"
+        fir_result = fir_apply(x_ref=to_uri(x_path), h_ref=to_uri(h_path), out_ref=to_uri(fir_out), mode="full")
+        self.assertTrue(fir_result["ok"])
+        self.assertTrue(np.allclose(np.load(fir_out), np.convolve(x, h, mode="full")))
+
+        iir_out = self.tmp_path / "iir.npy"
+        iir_result = iir_apply(
+            x_ref=to_uri(x_path),
+            b_ref=to_uri(b_path),
+            a_ref=to_uri(a_path),
+            out_ref=to_uri(iir_out),
+        )
+        self.assertTrue(iir_result["ok"])
+        self.assertTrue(np.allclose(np.load(iir_out), spsig.lfilter(b, a, x)))
+
+        zi = np.array([0.0], dtype=np.float64)
+        zi_path = self.tmp_path / "zi.npy"
+        np.save(zi_path, zi)
+        iir_with_state_out = self.tmp_path / "iir_state.npy"
+        iir_state_result = iir_apply(
+            x_ref=to_uri(x_path),
+            b_ref=to_uri(b_path),
+            a_ref=to_uri(a_path),
+            out_ref=to_uri(iir_with_state_out),
+            zi_ref=to_uri(zi_path),
+        )
+        self.assertTrue(iir_state_result["ok"])
+        self.assertIn("zf_ref", iir_state_result)
+
+    def test_resample_poly_and_decimate(self) -> None:
+        x = np.random.default_rng(2).standard_normal(300).astype(np.float64)
+        x_path = self.tmp_path / "x_resample.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=12000.0)
+
+        poly_out = self.tmp_path / "poly.npy"
+        dec_out = self.tmp_path / "dec.npy"
+
+        poly_result = resample_poly(x_ref=to_uri(x_path), out_ref=to_uri(poly_out), up=3, down=2)
+        self.assertTrue(poly_result["ok"])
+        y_poly = np.load(poly_out)
+        self.assertEqual(y_poly.shape[-1], spsig.resample_poly(x, up=3, down=2).shape[-1])
+
+        poly_meta = json.loads(Path(str(poly_out) + ".meta.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(float(poly_meta["fs"]), 18000.0)
+
+        dec_result = decimate(x_ref=to_uri(x_path), out_ref=to_uri(dec_out), factor=3, ftype="fir", zero_phase=True)
+        self.assertTrue(dec_result["ok"])
+        y_dec = np.load(dec_out)
+        self.assertEqual(y_dec.shape[-1], spsig.decimate(x, q=3, ftype="fir", zero_phase=True).shape[-1])
+
+        dec_meta = json.loads(Path(str(dec_out) + ".meta.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(float(dec_meta["fs"]), 4000.0)
 
     def test_rms_peak_and_db_amplitude(self) -> None:
         x = np.array([1.0, -1.0, 2.0, -2.0], dtype=np.float32)
