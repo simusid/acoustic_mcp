@@ -251,3 +251,6 @@ Then open: `http://127.0.0.1:5001`
 - `auto` (default): try MCP tool type first; if backend only supports `function` tools, automatically fall back to a function bridge that calls this MCP server.
 - `mcp`: force native MCP tool type.
 - `function`: force function-bridge mode.
+
+Compatibility note:
+- The Flask app does not rely on `previous_response_id` so it works with OpenAI-compatible backends (for example llama.cpp) that do not implement that field.

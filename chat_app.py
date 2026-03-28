@@ -296,50 +296,52 @@ def _response_function_calls(response: Any) -> list[Any]:
     return calls
 
 
-def _chat_with_remote_mcp(client: OpenAI, model: str, user_message: str, previous_response_id: str | None) -> Any:
+def _history_to_input(history: list[dict[str, str]]) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for message in history:
+        role = str(message.get("role", "")).strip().lower()
+        content = message.get("content", "")
+        if role in {"user", "assistant"} and isinstance(content, str) and content:
+            items.append({"role": role, "content": content})
+    return items
+
+
+def _chat_with_remote_mcp(client: OpenAI, model: str, input_items: list[dict[str, str]]) -> Any:
     return client.responses.create(
         model=model,
-        input=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_message},
-        ],
-        previous_response_id=previous_response_id,
+        input=input_items,
         tools=[_mcp_tool()],
         tool_choice="auto",
     )
 
 
-def _chat_with_function_bridge(
-    client: OpenAI, model: str, user_message: str, previous_response_id: str | None, max_tool_rounds: int = 8
-) -> Any:
+def _chat_with_function_bridge(client: OpenAI, model: str, input_items: list[dict[str, str]], max_tool_rounds: int = 8) -> Any:
     server_url = _mcp_server_url()
     mcp_tools = _list_mcp_tools(server_url)
     if not mcp_tools:
         raise RuntimeError(f"No MCP tools were discovered at {server_url}")
 
     function_tools = _function_tools_from_mcp(mcp_tools)
-    response = client.responses.create(
-        model=model,
-        input=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_message},
-        ],
-        previous_response_id=previous_response_id,
-        tools=function_tools,
-        tool_choice="auto",
-    )
+    working_input = list(input_items)
+    response = None
 
     for _ in range(max_tool_rounds):
+        response = client.responses.create(
+            model=model,
+            input=working_input,
+            tools=function_tools,
+            tool_choice="auto",
+        )
+
         calls = _response_function_calls(response)
         if not calls:
             break
 
-        tool_outputs: list[dict[str, Any]] = []
+        tool_results: list[dict[str, Any]] = []
         for call in calls:
             name = getattr(call, "name", "")
-            call_id = getattr(call, "call_id", "")
             raw_args = getattr(call, "arguments", "") or "{}"
-            if not name or not call_id:
+            if not name:
                 continue
 
             try:
@@ -350,25 +352,29 @@ def _chat_with_function_bridge(
                 parsed_args = {}
 
             result = _call_mcp_tool(server_url=server_url, name=name, arguments=parsed_args)
-            tool_outputs.append(
+            tool_results.append(
                 {
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": json.dumps(result),
+                    "name": name,
+                    "arguments": parsed_args,
+                    "result": result,
                 }
             )
 
-        if not tool_outputs:
+        if not tool_results:
             break
 
-        response = client.responses.create(
-            model=model,
-            previous_response_id=response.id,
-            input=tool_outputs,
-            tools=function_tools,
-            tool_choice="auto",
+        working_input.append(
+            {
+                "role": "user",
+                "content": (
+                    "Use these MCP tool results to continue answering the user's request:\n"
+                    f"{json.dumps(tool_results)}"
+                ),
+            }
         )
 
+    if response is None:
+        raise RuntimeError("No response received from model")
     return response
 
 
@@ -393,7 +399,6 @@ def history() -> Any:
 @app.post("/reset")
 def reset() -> Any:
     session["history"] = []
-    session.pop("previous_response_id", None)
     session.pop("resolved_tool_mode", None)
     return jsonify({"ok": True})
 
@@ -410,10 +415,10 @@ def chat() -> Any:
 
     try:
         client, model = _get_client_and_model()
-        previous_response_id = session.get("previous_response_id")
         configured_tool_mode = os.getenv("OPENAI_TOOL_MODE", "auto").strip().lower()
         if configured_tool_mode not in {"auto", "mcp", "function"}:
             raise RuntimeError("OPENAI_TOOL_MODE must be one of: auto, mcp, function")
+        input_items = _history_to_input(history)
 
         if configured_tool_mode == "auto":
             tool_mode = session.get("resolved_tool_mode", "auto")
@@ -421,21 +426,21 @@ def chat() -> Any:
             tool_mode = configured_tool_mode
 
         if tool_mode == "mcp":
-            response = _chat_with_remote_mcp(client, model, user_message, previous_response_id)
+            response = _chat_with_remote_mcp(client, model, input_items)
             if configured_tool_mode == "auto":
                 session["resolved_tool_mode"] = "mcp"
         elif tool_mode == "function":
-            response = _chat_with_function_bridge(client, model, user_message, previous_response_id)
+            response = _chat_with_function_bridge(client, model, input_items)
             if configured_tool_mode == "auto":
                 session["resolved_tool_mode"] = "function"
         else:
             try:
-                response = _chat_with_remote_mcp(client, model, user_message, previous_response_id)
+                response = _chat_with_remote_mcp(client, model, input_items)
                 if configured_tool_mode == "auto":
                     session["resolved_tool_mode"] = "mcp"
             except Exception as exc:
                 if _is_function_tools_only_error(exc):
-                    response = _chat_with_function_bridge(client, model, user_message, previous_response_id)
+                    response = _chat_with_function_bridge(client, model, input_items)
                     if configured_tool_mode == "auto":
                         session["resolved_tool_mode"] = "function"
                 else:
@@ -446,7 +451,6 @@ def chat() -> Any:
     reply = _extract_text(response) or "(No text response returned)"
     history.append({"role": "assistant", "content": reply})
     session["history"] = history
-    session["previous_response_id"] = response.id
 
     return jsonify({"reply": reply, "response_id": response.id})
 
