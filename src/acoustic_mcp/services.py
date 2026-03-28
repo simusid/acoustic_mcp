@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
+from os import PathLike
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +114,44 @@ def _validate_audio_input(path: Path, expected_suffix: str, field_name: str) -> 
             f"{field_name} must point to a {expected_suffix} file",
             {"path": str(path)},
         )
+
+
+def _coerce_directory_path(value: str | PathLike[str]) -> Path:
+    if not isinstance(value, (str, PathLike)):
+        raise ToolError("E_PARAM_INVALID", "directory_path must be a path string", {"directory_path": value})
+
+    raw = str(value).strip()
+    if not raw:
+        raise ToolError("E_PARAM_INVALID", "directory_path must not be empty", {"directory_path": value})
+
+    if raw.startswith("file://"):
+        path = ref_to_path(raw, "directory_path")
+    else:
+        base = Path(raw).expanduser()
+        path = (Path.cwd() / base).resolve() if not base.is_absolute() else base.resolve()
+
+    if not path.exists():
+        raise ToolError("E_REF_NOT_FOUND", "directory_path was not found", {"path": str(path)})
+    if not path.is_dir():
+        raise ToolError("E_REF_INVALID", "directory_path must be a directory", {"path": str(path)})
+    return path
+
+
+def list_files(*, directory_path: str, recursive: bool = False) -> dict[str, Any]:
+    try:
+        directory = _coerce_directory_path(directory_path)
+        iterator = directory.rglob("*") if recursive else directory.iterdir()
+        files = sorted(str(path.resolve()) for path in iterator if path.is_file())
+        return {
+            "ok": True,
+            "directory_path": str(directory),
+            "recursive": bool(recursive),
+            "files": files,
+            "count": len(files),
+            "warnings": [],
+        }
+    except Exception as exc:
+        return safe_error_payload(exc)
 
 
 def fftfreq(*, n: int, fs: float, out_ref: str | None = None) -> dict[str, Any]:

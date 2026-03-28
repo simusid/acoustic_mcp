@@ -4,7 +4,7 @@ import os
 
 from mcp.server.fastmcp import FastMCP
 
-from .services import db_amplitude, fftfreq, peak, read_mp3, read_wav, rms, window_hann, write_mp3, write_wav
+from .services import db_amplitude, fftfreq, list_files, peak, read_mp3, read_wav, rms, window_hann, write_mp3, write_wav
 
 mcp = FastMCP("acoustic-mcp")
 
@@ -73,6 +73,12 @@ def tool_write_mp3(
 ) -> dict:
     """Write an array reference to an MP3 file."""
     return write_mp3(x_ref=x_ref, out_ref=out_ref, fs=fs, axis_time=axis_time, bitrate_kbps=bitrate_kbps)
+
+
+@mcp.tool()
+def tool_list_files(directory_path: str, recursive: bool = False) -> dict:
+    """List files contained in a directory path."""
+    return list_files(directory_path=directory_path, recursive=recursive)
 
 
 if __name__ == "__main__":

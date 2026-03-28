@@ -186,6 +186,7 @@ This repository now includes a minimal Python MCP server with the following impl
 - `write_wav`
 - `read_mp3`
 - `write_mp3`
+- `list_files`
 
 Code location:
 - `src/acoustic_mcp/services.py` (tool logic + validation)

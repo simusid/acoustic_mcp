@@ -28,6 +28,7 @@ MCP_ALLOWED_TOOLS = [
     "tool_write_wav",
     "tool_read_mp3",
     "tool_write_mp3",
+    "tool_list_files",
 ]
 
 PAGE_HTML = """

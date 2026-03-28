@@ -17,6 +17,7 @@ if str(SRC) not in sys.path:
 from acoustic_mcp.services import (
     db_amplitude,
     fftfreq,
+    list_files,
     peak,
     read_mp3,
     read_wav,
@@ -84,6 +85,41 @@ class ServiceTests(unittest.TestCase):
         result = rms(x_ref="/tmp/x.npy", out_ref=to_uri(self.tmp_path / "out.npy"))
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "E_REF_INVALID")
+
+    def test_list_files_non_recursive(self) -> None:
+        root = self.tmp_path / "scan_root"
+        nested = root / "nested"
+        nested.mkdir(parents=True)
+        (root / "a.txt").write_text("a", encoding="utf-8")
+        (root / "b.npy").write_text("b", encoding="utf-8")
+        (nested / "c.txt").write_text("c", encoding="utf-8")
+
+        result = list_files(directory_path=str(root), recursive=False)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(
+            result["files"],
+            sorted([str((root / "a.txt").resolve()), str((root / "b.npy").resolve())]),
+        )
+
+    def test_list_files_recursive_and_not_found(self) -> None:
+        root = self.tmp_path / "scan_recursive"
+        nested = root / "nested"
+        nested.mkdir(parents=True)
+        (root / "a.txt").write_text("a", encoding="utf-8")
+        (nested / "b.txt").write_text("b", encoding="utf-8")
+
+        recursive_result = list_files(directory_path=str(root), recursive=True)
+        self.assertTrue(recursive_result["ok"])
+        self.assertEqual(recursive_result["count"], 2)
+        self.assertEqual(
+            recursive_result["files"],
+            sorted([str((root / "a.txt").resolve()), str((nested / "b.txt").resolve())]),
+        )
+
+        missing_result = list_files(directory_path=str(self.tmp_path / "does_not_exist"), recursive=True)
+        self.assertFalse(missing_result["ok"])
+        self.assertEqual(missing_result["error"]["code"], "E_REF_NOT_FOUND")
 
     def test_write_and_read_wav(self) -> None:
         x = np.stack(
