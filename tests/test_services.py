@@ -16,25 +16,35 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from acoustic_mcp.services import (
+    bin_to_freq,
+    clip,
     db_amplitude,
     decimate,
     fftfreq,
     fir_apply,
+    freq_to_bin,
     frame,
     iir_apply,
     irfft,
     list_files,
     overlap_add,
     peak,
+    peak_to_peak,
     read_text,
     read_mp3,
     read_wav,
     resample_poly,
     rfft,
+    rfftfreq,
     rms,
+    sample_to_time,
     scalar_to_text,
     spectrogram,
+    time_to_sample,
+    time_vector,
     welch_psd,
+    window_blackman,
+    window_hamming,
     window_hann,
     write_text,
     write_mp3,
@@ -73,6 +83,60 @@ class ServiceTests(unittest.TestCase):
         result = fftfreq(n=8, fs=8.0, out_ref=None)
         self.assertTrue(result["ok"])
         self.assertEqual(result["freq_hz"], [0.0, 1.0, 2.0, 3.0, -4.0, -3.0, -2.0, -1.0])
+
+    def test_rfftfreq_windows_peak_to_peak_and_clip(self) -> None:
+        rfftfreq_result = rfftfreq(n=8, fs=8.0, out_ref=None)
+        self.assertTrue(rfftfreq_result["ok"])
+        self.assertEqual(rfftfreq_result["freq_hz"], [0.0, 1.0, 2.0, 3.0, 4.0])
+
+        hamming_out = self.tmp_path / "hamming.npy"
+        blackman_out = self.tmp_path / "blackman.npy"
+        hamming_result = window_hamming(n=8, out_ref=to_uri(hamming_out), periodic=False)
+        blackman_result = window_blackman(n=8, out_ref=to_uri(blackman_out), periodic=False)
+        self.assertTrue(hamming_result["ok"])
+        self.assertTrue(blackman_result["ok"])
+        self.assertEqual(np.load(hamming_out).shape, (8,))
+        self.assertEqual(np.load(blackman_out).shape, (8,))
+        self.assertGreater(float(np.load(hamming_out)[0]), 0.0)
+        self.assertAlmostEqual(float(np.load(blackman_out)[0]), 0.0, places=6)
+
+        x = np.array([-2.0, -1.0, 1.0, 3.0], dtype=np.float32)
+        x_path = self.tmp_path / "x_levels.npy"
+        np.save(x_path, x)
+
+        ptp_out = self.tmp_path / "ptp.npy"
+        clip_out = self.tmp_path / "clip.npy"
+        ptp_result = peak_to_peak(x_ref=to_uri(x_path), out_ref=to_uri(ptp_out))
+        clip_result = clip(x_ref=to_uri(x_path), out_ref=to_uri(clip_out), lo=-0.5, hi=1.5)
+        self.assertTrue(ptp_result["ok"])
+        self.assertTrue(clip_result["ok"])
+        self.assertAlmostEqual(float(np.load(ptp_out)), 5.0)
+        self.assertTrue(np.allclose(np.load(clip_out), np.array([-0.5, -0.5, 1.0, 1.5], dtype=np.float32)))
+
+    def test_time_and_frequency_index_utilities(self) -> None:
+        time_out = self.tmp_path / "time.npy"
+        time_result = time_vector(n=5, fs=2.0, out_ref=to_uri(time_out))
+        self.assertTrue(time_result["ok"])
+        self.assertTrue(np.allclose(np.load(time_out), np.array([0.0, 0.5, 1.0, 1.5, 2.0], dtype=np.float64)))
+
+        sample_result = sample_to_time(sample_idx=3, fs=2.0)
+        self.assertTrue(sample_result["ok"])
+        self.assertAlmostEqual(float(sample_result["time_s"]), 1.5)
+
+        nearest_result = time_to_sample(t=1.26, fs=4.0, rounding="nearest")
+        floor_result = time_to_sample(t=1.26, fs=4.0, rounding="floor")
+        ceil_result = time_to_sample(t=1.26, fs=4.0, rounding="ceil")
+        self.assertEqual(nearest_result["sample_idx"], 5)
+        self.assertEqual(floor_result["sample_idx"], 5)
+        self.assertEqual(ceil_result["sample_idx"], 6)
+
+        freq_to_bin_result = freq_to_bin(f=2000.0, fs=8000.0, n=8, one_sided=True)
+        self.assertTrue(freq_to_bin_result["ok"])
+        self.assertEqual(freq_to_bin_result["bin_index"], 2)
+
+        bin_to_freq_result = bin_to_freq(k=2, fs=8000.0, n=8, one_sided=True)
+        self.assertTrue(bin_to_freq_result["ok"])
+        self.assertAlmostEqual(float(bin_to_freq_result["f_hz"]), 2000.0)
 
     def test_rfft_irfft_roundtrip(self) -> None:
         x = np.random.default_rng(0).standard_normal(256).astype(np.float32)

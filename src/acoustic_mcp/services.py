@@ -274,6 +274,128 @@ def fftfreq(*, n: int, fs: float, out_ref: str | None = None) -> dict[str, Any]:
         return safe_error_payload(exc)
 
 
+def rfftfreq(*, n: int, fs: float, out_ref: str | None = None) -> dict[str, Any]:
+    try:
+        n_i = _validate_positive_int("n", n, 1)
+        fs_val = _resolve_fs(fs, {})
+
+        freqs = np.fft.rfftfreq(n_i, d=1.0 / fs_val)
+        if out_ref is None:
+            return {"ok": True, "freq_hz": freqs.tolist(), "warnings": []}
+        return write_array_result(
+            array=freqs.astype(np.float64, copy=False),
+            out_ref=out_ref,
+            tool="rfftfreq",
+            fs=fs_val,
+            axis_time=None,
+            units="Hz",
+            channels=[],
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def time_vector(*, n: int, fs: float, out_ref: str) -> dict[str, Any]:
+    try:
+        n_i = _validate_positive_int("n", n, 1)
+        fs_val = _resolve_fs(fs, {})
+        t = (np.arange(n_i, dtype=np.float64) / fs_val).astype(np.float64, copy=False)
+        return write_array_result(
+            array=t,
+            out_ref=out_ref,
+            tool="time_vector",
+            fs=fs_val,
+            axis_time=-1,
+            units="s",
+            channels=[],
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def sample_to_time(*, sample_idx: int, fs: float) -> dict[str, Any]:
+    try:
+        sample_idx_i = int(sample_idx)
+        fs_val = _resolve_fs(fs, {})
+        return {
+            "ok": True,
+            "sample_idx": sample_idx_i,
+            "time_s": sample_idx_i / fs_val,
+            "warnings": [],
+        }
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def time_to_sample(*, t: float, fs: float, rounding: str = "nearest") -> dict[str, Any]:
+    try:
+        fs_val = _resolve_fs(fs, {})
+        if rounding not in {"nearest", "floor", "ceil"}:
+            raise ToolError("E_PARAM_RANGE", "rounding must be nearest|floor|ceil", {"rounding": rounding})
+
+        sample = float(t) * fs_val
+        if rounding == "nearest":
+            sample_idx = int(np.rint(sample))
+        elif rounding == "floor":
+            sample_idx = int(np.floor(sample))
+        else:
+            sample_idx = int(np.ceil(sample))
+
+        return {
+            "ok": True,
+            "time_s": float(t),
+            "sample_idx": sample_idx,
+            "rounding": rounding,
+            "warnings": [],
+        }
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def freq_to_bin(*, f: float, fs: float, n: int, one_sided: bool = True) -> dict[str, Any]:
+    try:
+        fs_val = _resolve_fs(fs, {})
+        n_i = _validate_positive_int("n", n, 1)
+        freq = float(f)
+        if one_sided:
+            if freq < 0 or freq > fs_val / 2.0:
+                raise ToolError("E_PARAM_RANGE", "f must be in [0, fs/2] for one_sided=True", {"f": freq, "fs": fs_val})
+            bins = np.fft.rfftfreq(n_i, d=1.0 / fs_val)
+        else:
+            bins = np.fft.fftfreq(n_i, d=1.0 / fs_val)
+
+        bin_index = int(np.argmin(np.abs(bins - freq)))
+        return {
+            "ok": True,
+            "f_hz": freq,
+            "bin_index": bin_index,
+            "one_sided": bool(one_sided),
+            "warnings": [],
+        }
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def bin_to_freq(*, k: int, fs: float, n: int, one_sided: bool = True) -> dict[str, Any]:
+    try:
+        fs_val = _resolve_fs(fs, {})
+        n_i = _validate_positive_int("n", n, 1)
+        bins = np.fft.rfftfreq(n_i, d=1.0 / fs_val) if one_sided else np.fft.fftfreq(n_i, d=1.0 / fs_val)
+        k_i = int(k)
+        if k_i < 0 or k_i >= bins.shape[0]:
+            raise ToolError("E_PARAM_RANGE", "k is out of valid bin range", {"k": k_i, "n_bins": int(bins.shape[0])})
+
+        return {
+            "ok": True,
+            "bin_index": k_i,
+            "f_hz": float(bins[k_i]),
+            "one_sided": bool(one_sided),
+            "warnings": [],
+        }
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def rfft(*, x_ref: str, out_ref: str, n: int | None = None, axis: int = -1, norm: str = "backward") -> dict[str, Any]:
     try:
         x, meta = load_array(x_ref, "x_ref")
@@ -339,6 +461,38 @@ def window_hann(*, n: int, out_ref: str, periodic: bool = False) -> dict[str, An
             array=window,
             out_ref=out_ref,
             tool="window_hann",
+            axis_time=-1,
+            units="linear",
+            channels="mono",
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def window_hamming(*, n: int, out_ref: str, periodic: bool = False) -> dict[str, Any]:
+    try:
+        n_i = _validate_positive_int("n", n, 1)
+        window = spsig.windows.hamming(M=n_i, sym=not periodic).astype(np.float64, copy=False)
+        return write_array_result(
+            array=window,
+            out_ref=out_ref,
+            tool="window_hamming",
+            axis_time=-1,
+            units="linear",
+            channels="mono",
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def window_blackman(*, n: int, out_ref: str, periodic: bool = False) -> dict[str, Any]:
+    try:
+        n_i = _validate_positive_int("n", n, 1)
+        window = spsig.windows.blackman(M=n_i, sym=not periodic).astype(np.float64, copy=False)
+        return write_array_result(
+            array=window,
+            out_ref=out_ref,
+            tool="window_blackman",
             axis_time=-1,
             units="linear",
             channels="mono",
@@ -745,6 +899,51 @@ def peak(*, x_ref: str, out_ref: str, axis: int = -1, keepdims: bool = False) ->
             tool="peak",
             fs=meta.get("fs"),
             axis_time=axis_time,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def peak_to_peak(*, x_ref: str, out_ref: str, axis: int = -1, keepdims: bool = False) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "peak_to_peak does not support complex arrays", {"dtype": str(x.dtype)})
+
+        axis_n = _normalize_axis(axis, x.ndim)
+        y = np.ptp(x, axis=axis_n, keepdims=keepdims)
+        y = y.astype(x.dtype, copy=False)
+
+        axis_time = _reduced_axis_time(meta.get("axis_time", -1), axis_n, keepdims, x.ndim)
+        return write_array_result(
+            array=y,
+            out_ref=out_ref,
+            tool="peak_to_peak",
+            fs=meta.get("fs"),
+            axis_time=axis_time,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def clip(*, x_ref: str, out_ref: str, lo: float, hi: float) -> dict[str, Any]:
+    try:
+        if lo > hi:
+            raise ToolError("E_PARAM_RANGE", "lo must be <= hi", {"lo": lo, "hi": hi})
+
+        x, meta = load_array(x_ref, "x_ref")
+        y = np.clip(x, lo, hi)
+
+        return write_array_result(
+            array=np.asarray(y),
+            out_ref=out_ref,
+            tool="clip",
+            fs=meta.get("fs"),
+            axis_time=meta.get("axis_time", -1),
             units=meta.get("units", "normalized"),
             channels=meta.get("channels", "mono"),
         )

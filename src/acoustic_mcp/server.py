@@ -5,25 +5,35 @@ import os
 from mcp.server.fastmcp import FastMCP
 
 from .services import (
+    bin_to_freq,
+    clip,
     db_amplitude,
     decimate,
     fftfreq,
     fir_apply,
+    freq_to_bin,
     frame,
     iir_apply,
     irfft,
     list_files,
     overlap_add,
     peak,
+    peak_to_peak,
     read_text,
     read_mp3,
     read_wav,
     resample_poly,
     rfft,
+    rfftfreq,
     rms,
+    sample_to_time,
     scalar_to_text,
     spectrogram,
+    time_to_sample,
+    time_vector,
     welch_psd,
+    window_blackman,
+    window_hamming,
     window_hann,
     write_text,
     write_mp3,
@@ -37,6 +47,42 @@ mcp = FastMCP("acoustic-mcp")
 def tool_fftfreq(n: int, fs: float, out_ref: str | None = None) -> dict:
     """Compute FFT bin frequencies and optionally write them to out_ref."""
     return fftfreq(n=n, fs=fs, out_ref=out_ref)
+
+
+@mcp.tool(name="rfftfreq")
+def tool_rfftfreq(n: int, fs: float, out_ref: str | None = None) -> dict:
+    """Compute one-sided FFT bin frequencies and optionally write them to out_ref."""
+    return rfftfreq(n=n, fs=fs, out_ref=out_ref)
+
+
+@mcp.tool(name="time_vector")
+def tool_time_vector(n: int, fs: float, out_ref: str) -> dict:
+    """Generate a time vector from sample count and sample rate."""
+    return time_vector(n=n, fs=fs, out_ref=out_ref)
+
+
+@mcp.tool(name="sample_to_time")
+def tool_sample_to_time(sample_idx: int, fs: float) -> dict:
+    """Convert a sample index to seconds."""
+    return sample_to_time(sample_idx=sample_idx, fs=fs)
+
+
+@mcp.tool(name="time_to_sample")
+def tool_time_to_sample(t: float, fs: float, rounding: str = "nearest") -> dict:
+    """Convert time in seconds to a sample index."""
+    return time_to_sample(t=t, fs=fs, rounding=rounding)
+
+
+@mcp.tool(name="freq_to_bin")
+def tool_freq_to_bin(f: float, fs: float, n: int, one_sided: bool = True) -> dict:
+    """Convert a frequency in Hz to the nearest FFT bin index."""
+    return freq_to_bin(f=f, fs=fs, n=n, one_sided=one_sided)
+
+
+@mcp.tool(name="bin_to_freq")
+def tool_bin_to_freq(k: int, fs: float, n: int, one_sided: bool = True) -> dict:
+    """Convert an FFT bin index to its frequency in Hz."""
+    return bin_to_freq(k=k, fs=fs, n=n, one_sided=one_sided)
 
 
 @mcp.tool(name="rfft")
@@ -55,6 +101,18 @@ def tool_irfft(X_ref: str, out_ref: str, n: int | None = None, axis: int = -1, n
 def tool_window_hann(n: int, out_ref: str, periodic: bool = False) -> dict:
     """Generate a Hann window vector."""
     return window_hann(n=n, out_ref=out_ref, periodic=periodic)
+
+
+@mcp.tool(name="window_hamming")
+def tool_window_hamming(n: int, out_ref: str, periodic: bool = False) -> dict:
+    """Generate a Hamming window vector."""
+    return window_hamming(n=n, out_ref=out_ref, periodic=periodic)
+
+
+@mcp.tool(name="window_blackman")
+def tool_window_blackman(n: int, out_ref: str, periodic: bool = False) -> dict:
+    """Generate a Blackman window vector."""
+    return window_blackman(n=n, out_ref=out_ref, periodic=periodic)
 
 
 @mcp.tool(name="frame")
@@ -192,6 +250,18 @@ def tool_rms(x_ref: str, out_ref: str, axis: int = -1, keepdims: bool = False) -
 def tool_peak(x_ref: str, out_ref: str, axis: int = -1, keepdims: bool = False) -> dict:
     """Compute absolute peak along a target axis."""
     return peak(x_ref=x_ref, out_ref=out_ref, axis=axis, keepdims=keepdims)
+
+
+@mcp.tool(name="peak_to_peak")
+def tool_peak_to_peak(x_ref: str, out_ref: str, axis: int = -1, keepdims: bool = False) -> dict:
+    """Compute peak-to-peak (max-min) along a target axis."""
+    return peak_to_peak(x_ref=x_ref, out_ref=out_ref, axis=axis, keepdims=keepdims)
+
+
+@mcp.tool(name="clip")
+def tool_clip(x_ref: str, out_ref: str, lo: float, hi: float) -> dict:
+    """Clip an array between lo and hi."""
+    return clip(x_ref=x_ref, out_ref=out_ref, lo=lo, hi=hi)
 
 
 @mcp.tool(name="db_amplitude")

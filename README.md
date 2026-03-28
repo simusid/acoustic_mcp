@@ -178,9 +178,17 @@ These are high-value extensions once V1 contracts and tests are stable.
 This repository now includes a minimal Python MCP server with the following implemented services:
 
 - `fftfreq`
+- `rfftfreq`
+- `time_vector`
+- `sample_to_time`
+- `time_to_sample`
+- `freq_to_bin`
+- `bin_to_freq`
 - `rfft`
 - `irfft`
 - `window_hann`
+- `window_hamming`
+- `window_blackman`
 - `frame`
 - `overlap_add`
 - `spectrogram`
@@ -191,6 +199,8 @@ This repository now includes a minimal Python MCP server with the following impl
 - `decimate`
 - `rms`
 - `peak`
+- `peak_to_peak`
+- `clip`
 - `db_amplitude`
 - `read_wav`
 - `write_wav`
