@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from urllib.parse import ParseResult, unquote, urlparse
+
+import numpy as np
+
+from .errors import ToolError
+
+VERSION = "1.0.0-draft"
+
+
+def parse_file_uri(uri: str, field_name: str) -> ParseResult:
+    if not isinstance(uri, str):
+        raise ToolError("E_REF_INVALID", f"{field_name} must be a file:// URI", {"value": uri})
+    parsed = urlparse(uri)
+    if parsed.scheme != "file":
+        raise ToolError("E_REF_INVALID", f"{field_name} must use file:// scheme", {"value": uri})
+    if not parsed.path:
+        raise ToolError("E_REF_INVALID", f"{field_name} must include an absolute path", {"value": uri})
+    path = Path(unquote(parsed.path))
+    if not path.is_absolute():
+        raise ToolError("E_REF_INVALID", f"{field_name} must include an absolute path", {"value": uri})
+    return parsed
+
+
+def _path_from_parsed(parsed: ParseResult) -> Path:
+    return Path(unquote(parsed.path))
+
+
+def _read_optional_meta(path: Path) -> dict[str, Any]:
+    meta_path = Path(str(path) + ".meta.json")
+    if not meta_path.exists():
+        return {}
+    try:
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def load_array(array_ref: str, field_name: str) -> tuple[np.ndarray, dict[str, Any]]:
+    parsed = parse_file_uri(array_ref, field_name)
+    path = _path_from_parsed(parsed)
+    if not path.exists():
+        raise ToolError("E_REF_NOT_FOUND", f"{field_name} was not found", {"path": str(path)})
+
+    suffix = path.suffix.lower()
+    if suffix not in {".npy", ".npz"}:
+        raise ToolError("E_REF_INVALID", "Only .npy and .npz are supported", {"path": str(path)})
+
+    try:
+        if suffix == ".npy":
+            data = np.load(path, allow_pickle=False)
+        else:
+            with np.load(path, allow_pickle=False) as bundle:
+                key = parsed.fragment
+                if key:
+                    if key not in bundle:
+                        raise ToolError(
+                            "E_REF_INVALID",
+                            "Requested .npz key does not exist",
+                            {"path": str(path), "key": key},
+                        )
+                    data = bundle[key]
+                else:
+                    keys = list(bundle.keys())
+                    if len(keys) != 1:
+                        raise ToolError(
+                            "E_REF_INVALID",
+                            "NPZ input without key must contain exactly one array",
+                            {"path": str(path), "keys": keys},
+                        )
+                    data = bundle[keys[0]]
+    except ToolError:
+        raise
+    except Exception as exc:  # pragma: no cover - fallback
+        raise ToolError("E_REF_INVALID", "Failed to read input array", {"path": str(path)}) from exc
+
+    if not np.issubdtype(data.dtype, np.number):
+        raise ToolError("E_DTYPE_UNSUPPORTED", "Array must be numeric", {"dtype": str(data.dtype)})
+    if not np.isfinite(data).all():
+        raise ToolError("E_DTYPE_UNSUPPORTED", "Array contains NaN/Inf", {"path": str(path)})
+
+    return np.asarray(data), _read_optional_meta(path)
+
+
+def _write_output_array(path: Path, key: str | None, array: np.ndarray) -> None:
+    suffix = path.suffix.lower()
+    if suffix not in {".npy", ".npz"}:
+        raise ToolError("E_REF_INVALID", "Only .npy and .npz are supported for output", {"path": str(path)})
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if suffix == ".npy":
+        if key:
+            raise ToolError("E_REF_INVALID", "NPY output does not support a key fragment", {"path": str(path)})
+        np.save(path, array)
+    else:
+        np.savez(path, **{(key or "arr_0"): array})
+
+
+def write_array_result(
+    *,
+    array: np.ndarray,
+    out_ref: str,
+    tool: str,
+    fs: float | int | None = None,
+    axis_time: int | None = -1,
+    units: str = "normalized",
+    channels: list[str] | str | None = None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    parsed = parse_file_uri(out_ref, "out_ref")
+    path = _path_from_parsed(parsed)
+
+    try:
+        _write_output_array(path, parsed.fragment or None, array)
+        meta_path = Path(str(path) + ".meta.json")
+        meta = {
+            "fs": fs,
+            "shape": list(array.shape),
+            "dtype": str(array.dtype),
+            "axis_time": axis_time,
+            "units": units,
+            "channels": channels if channels is not None else "mono",
+            "tool": tool,
+            "version": VERSION,
+        }
+        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    except ToolError:
+        raise
+    except Exception as exc:  # pragma: no cover - fallback
+        raise ToolError("E_REF_WRITE", "Failed to write output", {"path": str(path)}) from exc
+
+    return {
+        "ok": True,
+        "out_ref": out_ref,
+        "meta_ref": f"file://{meta_path}",
+        "warnings": warnings or [],
+    }
+
+
+def safe_error_payload(exc: Exception) -> dict[str, Any]:
+    if isinstance(exc, ToolError):
+        return {"ok": False, "error": exc.to_payload()}
+    return {"ok": False, "error": {"code": "E_INTERNAL", "message": str(exc)}}
