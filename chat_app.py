@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 from typing import Any
 
+import anyio
 from flask import Flask, jsonify, render_template_string, request, session
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from openai import OpenAI
 
 app = Flask(__name__)
@@ -221,7 +225,7 @@ def _extract_text(response: Any) -> str:
 
 
 def _mcp_tool() -> dict[str, Any]:
-    mcp_server_url = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp").strip()
+    mcp_server_url = _mcp_server_url()
     return {
         "type": "mcp",
         "server_label": "acoustic_mcp",
@@ -232,11 +236,147 @@ def _mcp_tool() -> dict[str, Any]:
     }
 
 
+def _mcp_server_url() -> str:
+    return os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp").strip()
+
+
+def _is_function_tools_only_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "tool must be 'function'" in text or 'tool must be "function"' in text
+
+
+async def _list_mcp_tools_async(server_url: str) -> list[dict[str, Any]]:
+    async with streamable_http_client(server_url) as (read_stream, write_stream, _):
+        async with ClientSession(read_stream, write_stream) as mcp_session:
+            await mcp_session.initialize()
+            result = await mcp_session.list_tools()
+            return [tool.model_dump(mode="json", exclude_none=True) for tool in result.tools]
+
+
+def _list_mcp_tools(server_url: str) -> list[dict[str, Any]]:
+    return anyio.run(_list_mcp_tools_async, server_url)
+
+
+async def _call_mcp_tool_async(server_url: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async with streamable_http_client(server_url) as (read_stream, write_stream, _):
+        async with ClientSession(read_stream, write_stream) as mcp_session:
+            await mcp_session.initialize()
+            result = await mcp_session.call_tool(name=name, arguments=arguments)
+            return result.model_dump(mode="json", exclude_none=True)
+
+
+def _call_mcp_tool(server_url: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return anyio.run(_call_mcp_tool_async, server_url, name, arguments)
+
+
+def _function_tools_from_mcp(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    function_tools: list[dict[str, Any]] = []
+    for tool in tools:
+        schema = tool.get("inputSchema")
+        if not isinstance(schema, dict):
+            schema = {"type": "object", "properties": {}}
+
+        function_tools.append(
+            {
+                "type": "function",
+                "name": tool["name"],
+                "description": tool.get("description") or "",
+                "parameters": schema,
+                "strict": False,
+            }
+        )
+    return function_tools
+
+
+def _response_function_calls(response: Any) -> list[Any]:
+    calls: list[Any] = []
+    for item in getattr(response, "output", []) or []:
+        if getattr(item, "type", "") == "function_call":
+            calls.append(item)
+    return calls
+
+
+def _chat_with_remote_mcp(client: OpenAI, model: str, user_message: str, previous_response_id: str | None) -> Any:
+    return client.responses.create(
+        model=model,
+        input=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_message},
+        ],
+        previous_response_id=previous_response_id,
+        tools=[_mcp_tool()],
+        tool_choice="auto",
+    )
+
+
+def _chat_with_function_bridge(
+    client: OpenAI, model: str, user_message: str, previous_response_id: str | None, max_tool_rounds: int = 8
+) -> Any:
+    server_url = _mcp_server_url()
+    mcp_tools = _list_mcp_tools(server_url)
+    if not mcp_tools:
+        raise RuntimeError(f"No MCP tools were discovered at {server_url}")
+
+    function_tools = _function_tools_from_mcp(mcp_tools)
+    response = client.responses.create(
+        model=model,
+        input=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_message},
+        ],
+        previous_response_id=previous_response_id,
+        tools=function_tools,
+        tool_choice="auto",
+    )
+
+    for _ in range(max_tool_rounds):
+        calls = _response_function_calls(response)
+        if not calls:
+            break
+
+        tool_outputs: list[dict[str, Any]] = []
+        for call in calls:
+            name = getattr(call, "name", "")
+            call_id = getattr(call, "call_id", "")
+            raw_args = getattr(call, "arguments", "") or "{}"
+            if not name or not call_id:
+                continue
+
+            try:
+                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+            except json.JSONDecodeError:
+                parsed_args = {}
+            if not isinstance(parsed_args, dict):
+                parsed_args = {}
+
+            result = _call_mcp_tool(server_url=server_url, name=name, arguments=parsed_args)
+            tool_outputs.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps(result),
+                }
+            )
+
+        if not tool_outputs:
+            break
+
+        response = client.responses.create(
+            model=model,
+            previous_response_id=response.id,
+            input=tool_outputs,
+            tools=function_tools,
+            tool_choice="auto",
+        )
+
+    return response
+
+
 @app.get("/")
 def index() -> str:
     model = os.getenv("OPENAI_MODEL", "<unset>")
     base_url = os.getenv("OPENAI_BASE_URL", "<unset>")
-    mcp_server_url = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
+    mcp_server_url = _mcp_server_url()
     return render_template_string(
         PAGE_HTML,
         model=model,
@@ -254,6 +394,7 @@ def history() -> Any:
 def reset() -> Any:
     session["history"] = []
     session.pop("previous_response_id", None)
+    session.pop("resolved_tool_mode", None)
     return jsonify({"ok": True})
 
 
@@ -269,16 +410,36 @@ def chat() -> Any:
 
     try:
         client, model = _get_client_and_model()
-        response = client.responses.create(
-            model=model,
-            input=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_message},
-            ],
-            previous_response_id=session.get("previous_response_id"),
-            tools=[_mcp_tool()],
-            tool_choice="auto",
-        )
+        previous_response_id = session.get("previous_response_id")
+        configured_tool_mode = os.getenv("OPENAI_TOOL_MODE", "auto").strip().lower()
+        if configured_tool_mode not in {"auto", "mcp", "function"}:
+            raise RuntimeError("OPENAI_TOOL_MODE must be one of: auto, mcp, function")
+
+        if configured_tool_mode == "auto":
+            tool_mode = session.get("resolved_tool_mode", "auto")
+        else:
+            tool_mode = configured_tool_mode
+
+        if tool_mode == "mcp":
+            response = _chat_with_remote_mcp(client, model, user_message, previous_response_id)
+            if configured_tool_mode == "auto":
+                session["resolved_tool_mode"] = "mcp"
+        elif tool_mode == "function":
+            response = _chat_with_function_bridge(client, model, user_message, previous_response_id)
+            if configured_tool_mode == "auto":
+                session["resolved_tool_mode"] = "function"
+        else:
+            try:
+                response = _chat_with_remote_mcp(client, model, user_message, previous_response_id)
+                if configured_tool_mode == "auto":
+                    session["resolved_tool_mode"] = "mcp"
+            except Exception as exc:
+                if _is_function_tools_only_error(exc):
+                    response = _chat_with_function_bridge(client, model, user_message, previous_response_id)
+                    if configured_tool_mode == "auto":
+                        session["resolved_tool_mode"] = "function"
+                else:
+                    raise
     except Exception as exc:
         return jsonify({"error": f"OpenAI request failed: {exc}"}), 500
 

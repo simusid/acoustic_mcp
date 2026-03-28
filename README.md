@@ -240,8 +240,14 @@ export OPENAI_API_KEY="your_key"
 export OPENAI_BASE_URL="https://api.openai.com/v1"
 export OPENAI_MODEL="gpt-4.1-mini"
 export MCP_SERVER_URL="http://127.0.0.1:8000/mcp"
+export OPENAI_TOOL_MODE="auto"
 
 python3 chat_app.py
 ```
 
 Then open: `http://127.0.0.1:5001`
+
+`OPENAI_TOOL_MODE` options:
+- `auto` (default): try MCP tool type first; if backend only supports `function` tools, automatically fall back to a function bridge that calls this MCP server.
+- `mcp`: force native MCP tool type.
+- `function`: force function-bridge mode.
