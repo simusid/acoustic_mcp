@@ -206,3 +206,17 @@ Run the MCP server:
 ```bash
 PYTHONPATH=src python3 -m acoustic_mcp.server
 ```
+
+Connect with the MCP web console (Inspector):
+
+1. Start the inspector:
+
+```bash
+npx @modelcontextprotocol/inspector
+```
+
+2. In the Inspector UI, add a server using `stdio` transport with:
+- Command: `python3`
+- Arguments: `-m acoustic_mcp.server`
+- Environment: `PYTHONPATH=src`
+- Working directory: this repo root
