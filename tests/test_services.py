@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +17,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from acoustic_mcp import server as acoustic_server
 from acoustic_mcp.services import (
     bin_to_freq,
     clip,
@@ -442,6 +445,17 @@ class ServiceTests(unittest.TestCase):
         result = rms(x_ref="/tmp/x.npy", out_ref=to_uri(self.tmp_path / "out.npy"))
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "E_REF_INVALID")
+
+    def test_server_main_list_tools(self) -> None:
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = acoustic_server.main(["--list-tools"])
+
+        output = stdout.getvalue()
+        self.assertEqual(exit_code, 0)
+        self.assertIn("stft\t", output)
+        self.assertIn("gcc_phat\t", output)
+        self.assertIn("write_text\t", output)
 
     def test_list_files_non_recursive(self) -> None:
         root = self.tmp_path / "scan_root"

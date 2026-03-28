@@ -13,6 +13,9 @@ dependencies = [
   "openai>=2.14.0",
 ]
 
+[project.scripts]
+acoustic-mcp = "acoustic_mcp.server:main"
+
 [build-system]
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"

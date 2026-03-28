@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import argparse
+import asyncio
 import os
+import sys
 
 from mcp.server.fastmcp import FastMCP
 
@@ -46,6 +49,17 @@ from .services import (
 )
 
 mcp = FastMCP("acoustic-mcp")
+
+
+async def _list_registered_tools() -> list[tuple[str, str]]:
+    tools = await mcp.list_tools()
+    return sorted(
+        (
+            str(tool.name),
+            str(getattr(tool, "description", "") or ""),
+        )
+        for tool in tools
+    )
 
 
 @mcp.tool(name="fftfreq")
@@ -436,10 +450,31 @@ def tool_scalar_to_text(
     return scalar_to_text(x_ref=x_ref, out_ref=out_ref, label=label, units=units, precision=precision)
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Acoustic MCP server")
+    parser.add_argument(
+        "--list-tools",
+        action="store_true",
+        help="List registered MCP tools and exit.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.list_tools:
+        for name, description in asyncio.run(_list_registered_tools()):
+            if description:
+                print(f"{name}\t{description}")
+            else:
+                print(name)
+        return 0
+
     transport = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
     valid_transports = {"stdio", "sse", "streamable-http"}
     if transport not in valid_transports:
         raise ValueError(f"Invalid MCP_TRANSPORT={transport!r}. Expected one of {sorted(valid_transports)}")
 
     mcp.run(transport=transport)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
