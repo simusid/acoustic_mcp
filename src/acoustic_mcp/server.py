@@ -34,6 +34,7 @@ from .services import (
     list_files,
     log_mel_spectrogram,
     overlap_add,
+    partial_track,
     peak,
     peak_to_peak,
     read_text,
@@ -45,7 +46,9 @@ from .services import (
     rms,
     sample_to_time,
     scalar_to_text,
+    sideband_detect,
     spl,
+    spectral_peak_pick,
     spectrogram,
     sos_apply,
     stft,
@@ -325,6 +328,72 @@ def tool_coherence(
         nperseg=nperseg,
         noverlap=noverlap,
         window=window,
+    )
+
+
+@mcp.tool(name="spectral_peak_pick")
+def tool_spectral_peak_pick(
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    threshold_db: float | None = None,
+    max_peaks: int | None = None,
+) -> dict:
+    """Find local spectral peaks in each time frame."""
+    return spectral_peak_pick(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        fs=fs,
+        axis_freq=axis_freq,
+        axis_time=axis_time,
+        threshold_db=threshold_db,
+        max_peaks=max_peaks,
+    )
+
+
+@mcp.tool(name="partial_track")
+def tool_partial_track(
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    method: str = "peak_link",
+) -> dict:
+    """Link nearby spectral peaks across frames into partial tracks."""
+    return partial_track(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        fs=fs,
+        axis_freq=axis_freq,
+        axis_time=axis_time,
+        method=method,
+    )
+
+
+@mcp.tool(name="sideband_detect")
+def tool_sideband_detect(
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    carrier_ref: str | None = None,
+    spacing_hz: float | None = None,
+    tolerance_hz: float = 1.0,
+) -> dict:
+    """Detect symmetric sideband pairs around carrier peaks."""
+    return sideband_detect(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        fs=fs,
+        axis_freq=axis_freq,
+        axis_time=axis_time,
+        carrier_ref=carrier_ref,
+        spacing_hz=spacing_hz,
+        tolerance_hz=tolerance_hz,
     )
 
 

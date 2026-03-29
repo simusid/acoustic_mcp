@@ -155,9 +155,18 @@ These are not yet implemented, but they are high-priority placeholders for a mor
 ### 10) Tonal, LOFAR, and DEMON Analysis
 - `lofar_spectrogram(x_ref, out_ref, fs, frame_len, hop_len, n_fft=None, averaging=None)`
 - `demon_demodulate(x_ref, out_ref, fs, band_ref=None, envelope_method="hilbert")`
+- `spectral_peak_pick(S_ref, out_ref, fs, axis_freq=-2, axis_time=-1, threshold_db=None, max_peaks=None)`
 - `cepstrum(x_ref, out_ref, axis=-1, mode="real")`
+- `modulation_spectrum(x_ref, out_ref, fs, band_ref=None, envelope_method="hilbert", nperseg=None, noverlap=None)`
+- `sideband_detect(S_ref, out_ref, fs, axis_freq=-2, axis_time=-1, carrier_ref=None, spacing_hz=None, tolerance_hz=1.0)`
+- `partial_track(S_ref, out_ref, fs, axis_freq=-2, axis_time=-1, method="peak_link")`
 - `harmonic_grouping(S_ref, out_ref, fs, axis_freq=-2, tolerance_cents=50.0)`
+- `inharmonic_series_fit(peaks_ref, out_ref, model="affine", max_order=None, tolerance_hz=1.0)`
+- `intermodulation_detect(peaks_ref, out_ref, max_order=3, tolerance_hz=1.0)`
+- `order_track(x_ref, out_ref, fs, shaft_rate_ref=None, rpm_ref=None, frame_len=None, hop_len=None)`
 - `tonal_track(S_ref, out_ref, fs, axis_freq=-2, axis_time=-1, method="peak_link")`
+- `bispectrum(x_ref, out_ref, fs, nperseg, noverlap=None, window="hann")`
+- `bicoherence(x_ref, out_ref, fs, nperseg, noverlap=None, window="hann")`
 
 ### 11) Detection and Decision Support
 - `cfar_detect(x_ref, out_ref, axis=-1, method="ca", guard_cells=2, reference_cells=8, pfa=1e-6)`
@@ -244,6 +253,9 @@ This repository now includes a minimal Python MCP server with the following impl
 - `welch_psd`
 - `csd`
 - `coherence`
+- `spectral_peak_pick`
+- `partial_track`
+- `sideband_detect`
 - `fir_design`
 - `fir_apply`
 - `iir_design`

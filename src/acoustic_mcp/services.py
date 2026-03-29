@@ -202,6 +202,106 @@ def _apply_binary_time_axis(
     return np.moveaxis(out, -1, axis_x)
 
 
+def _spectral_plane_2d(S: np.ndarray, *, axis_freq: int, axis_time: int) -> np.ndarray:
+    if S.ndim != 2:
+        raise ToolError("E_SHAPE_MISMATCH", "S_ref must be a 2D frequency-time array", {"shape": list(S.shape)})
+
+    axis_freq_n = _normalize_axis(axis_freq, S.ndim)
+    axis_time_n = _normalize_axis(axis_time, S.ndim)
+    if axis_freq_n == axis_time_n:
+        raise ToolError("E_AXIS_INVALID", "axis_freq and axis_time must be different", {"axis_freq": axis_freq, "axis_time": axis_time})
+    return np.moveaxis(S, (axis_freq_n, axis_time_n), (0, 1))
+
+
+def _one_sided_freq_grid(n_bins: int, fs: float) -> np.ndarray:
+    n_bins_i = _validate_positive_int("n_bins", n_bins, 1)
+    n_fft = 1 if n_bins_i == 1 else 2 * (n_bins_i - 1)
+    return np.fft.rfftfreq(n_fft, d=1.0 / fs).astype(np.float64, copy=False)
+
+
+def _frame_peak_rows(
+    frame_mag: np.ndarray,
+    freqs_hz: np.ndarray,
+    *,
+    threshold_db: float | None,
+    max_peaks: int | None,
+) -> list[tuple[int, float, float, float]]:
+    if frame_mag.ndim != 1:
+        raise ToolError("E_SHAPE_MISMATCH", "frame_mag must be 1D", {"shape": list(frame_mag.shape)})
+
+    if frame_mag.size == 0:
+        return []
+
+    peaks, _ = spsig.find_peaks(frame_mag)
+    boundary_peaks: list[int] = []
+    if frame_mag.size == 1:
+        boundary_peaks.append(0)
+    else:
+        if frame_mag[0] > frame_mag[1]:
+            boundary_peaks.append(0)
+        if frame_mag[-1] > frame_mag[-2]:
+            boundary_peaks.append(frame_mag.size - 1)
+
+    if boundary_peaks:
+        peaks = np.unique(np.concatenate((peaks, np.asarray(boundary_peaks, dtype=np.int64))))
+
+    if peaks.size == 0 and float(np.max(frame_mag)) > 0.0:
+        peaks = np.asarray([int(np.argmax(frame_mag))], dtype=np.int64)
+
+    if peaks.size == 0:
+        return []
+
+    values = frame_mag[peaks].astype(np.float64, copy=False)
+    frame_max = max(float(np.max(frame_mag)), np.finfo(np.float64).tiny)
+    db_rel = 20.0 * np.log10(np.maximum(values, np.finfo(np.float64).tiny) / frame_max)
+
+    if threshold_db is not None:
+        keep = db_rel >= float(threshold_db)
+        peaks = peaks[keep]
+        values = values[keep]
+        db_rel = db_rel[keep]
+
+    if peaks.size == 0:
+        return []
+
+    if max_peaks is not None and peaks.size > max_peaks:
+        order = np.argsort(values)[::-1][:max_peaks]
+        peaks = peaks[order]
+        values = values[order]
+        db_rel = db_rel[order]
+
+    order = np.argsort(peaks)
+    peaks = peaks[order]
+    values = values[order]
+    db_rel = db_rel[order]
+
+    return [
+        (int(bin_idx), float(freqs_hz[bin_idx]), float(value), float(level_db))
+        for bin_idx, value, level_db in zip(peaks.tolist(), values.tolist(), db_rel.tolist(), strict=True)
+    ]
+
+
+def _carrier_frequencies_from_ref(carrier_ref: str) -> np.ndarray:
+    carrier_array, carrier_meta = load_array(carrier_ref, "carrier_ref")
+    carrier_real = np.real(np.asarray(carrier_array))
+    if carrier_real.ndim == 1:
+        freqs = carrier_real.astype(np.float64, copy=False)
+    elif carrier_real.ndim == 2:
+        columns = carrier_meta.get("columns")
+        if isinstance(columns, list) and "freq_hz" in columns:
+            freqs = carrier_real[:, int(columns.index("freq_hz"))].astype(np.float64, copy=False)
+        elif carrier_real.shape[1] >= 4:
+            freqs = carrier_real[:, 3].astype(np.float64, copy=False)
+        elif carrier_real.shape[1] >= 3:
+            freqs = carrier_real[:, 2].astype(np.float64, copy=False)
+        else:
+            freqs = carrier_real.reshape(-1).astype(np.float64, copy=False)
+    else:
+        freqs = carrier_real.reshape(-1).astype(np.float64, copy=False)
+
+    return np.unique(freqs[np.isfinite(freqs)])
+
+
 def _pad_width_last(ndim: int, left: int, right: int) -> list[tuple[int, int]]:
     return [(0, 0)] * (ndim - 1) + [(left, right)]
 
@@ -1259,6 +1359,294 @@ def coherence(
         )
     except ValueError as exc:
         return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid coherence configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def spectral_peak_pick(
+    *,
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    threshold_db: float | None = None,
+    max_peaks: int | None = None,
+) -> dict[str, Any]:
+    try:
+        S, meta = load_array(S_ref, "S_ref")
+        fs_val = _resolve_fs(fs, {})
+        max_peaks_i = None if max_peaks is None else _validate_positive_int("max_peaks", max_peaks, 1)
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
+        mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
+        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+
+        rows: list[list[float]] = []
+        for time_index in range(mag.shape[1]):
+            for bin_index, freq_hz, value_linear, level_db in _frame_peak_rows(
+                mag[:, time_index],
+                freqs_hz,
+                threshold_db=threshold_db,
+                max_peaks=max_peaks_i,
+            ):
+                rows.append([float(time_index), float(bin_index), freq_hz, value_linear, level_db])
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 5), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="spectral_peak_pick",
+            fs=fs_val,
+            axis_time=None,
+            units="peak-table",
+            channels=[],
+            extra_meta={
+                "columns": ["time_index", "bin_index", "freq_hz", "value_linear", "level_db_rel_frame"],
+                "source_units": meta.get("units", "normalized"),
+                "threshold_db_rel_frame": threshold_db,
+                "max_peaks": max_peaks_i,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def partial_track(
+    *,
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    method: str = "peak_link",
+) -> dict[str, Any]:
+    try:
+        if method != "peak_link":
+            raise ToolError("E_PARAM_RANGE", "method must be peak_link", {"method": method})
+
+        S, meta = load_array(S_ref, "S_ref")
+        fs_val = _resolve_fs(fs, {})
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
+        mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
+        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        max_bin_step = max(1, int(np.ceil(mag.shape[0] / 64.0)))
+
+        next_track_id = 0
+        active_tracks: dict[int, int] = {}
+        rows: list[list[float]] = []
+
+        for time_index in range(mag.shape[1]):
+            peaks = _frame_peak_rows(mag[:, time_index], freqs_hz, threshold_db=-20.0, max_peaks=32)
+            peaks_sorted = sorted(peaks, key=lambda item: (-item[2], item[0]))
+
+            candidate_pairs: list[tuple[int, float, int, int]] = []
+            track_ids = sorted(active_tracks)
+            for peak_idx, (bin_index, _freq_hz, value_linear, _level_db) in enumerate(peaks_sorted):
+                for track_id in track_ids:
+                    distance = abs(bin_index - active_tracks[track_id])
+                    if distance <= max_bin_step:
+                        candidate_pairs.append((distance, -value_linear, track_id, peak_idx))
+
+            assigned_tracks: set[int] = set()
+            assigned_peaks: set[int] = set()
+            assignments: dict[int, tuple[int, float, float]] = {}
+            for _distance, _neg_value, track_id, peak_idx in sorted(candidate_pairs):
+                if track_id in assigned_tracks or peak_idx in assigned_peaks:
+                    continue
+                bin_index, freq_hz, value_linear, _level_db = peaks_sorted[peak_idx]
+                assignments[track_id] = (bin_index, freq_hz, value_linear)
+                assigned_tracks.add(track_id)
+                assigned_peaks.add(peak_idx)
+
+            next_active_tracks: dict[int, int] = {}
+            for track_id in sorted(assignments):
+                bin_index, freq_hz, value_linear = assignments[track_id]
+                rows.append([float(track_id), float(time_index), float(bin_index), freq_hz, value_linear])
+                next_active_tracks[track_id] = bin_index
+
+            for peak_idx, (bin_index, freq_hz, value_linear, _level_db) in enumerate(peaks_sorted):
+                if peak_idx in assigned_peaks:
+                    continue
+                track_id = next_track_id
+                next_track_id += 1
+                rows.append([float(track_id), float(time_index), float(bin_index), freq_hz, value_linear])
+                next_active_tracks[track_id] = bin_index
+
+            active_tracks = next_active_tracks
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 5), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="partial_track",
+            fs=fs_val,
+            axis_time=None,
+            units="track-table",
+            channels=[],
+            extra_meta={
+                "columns": ["track_id", "time_index", "bin_index", "freq_hz", "value_linear"],
+                "source_units": meta.get("units", "normalized"),
+                "method": method,
+                "link_threshold_bins": max_bin_step,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        payload["track_count"] = int(next_track_id)
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def sideband_detect(
+    *,
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    carrier_ref: str | None = None,
+    spacing_hz: float | None = None,
+    tolerance_hz: float = 1.0,
+) -> dict[str, Any]:
+    try:
+        S, meta = load_array(S_ref, "S_ref")
+        fs_val = _resolve_fs(fs, {})
+        tolerance_hz_v = _validate_nonnegative_float("tolerance_hz", tolerance_hz)
+        spacing_hz_v = None if spacing_hz is None else _validate_nonnegative_float("spacing_hz", spacing_hz)
+        if spacing_hz_v is not None and spacing_hz_v <= 0.0:
+            raise ToolError("E_PARAM_RANGE", "spacing_hz must be > 0 when provided", {"spacing_hz": spacing_hz})
+
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
+        mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
+        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        carrier_freqs = None if carrier_ref is None else _carrier_frequencies_from_ref(carrier_ref)
+
+        rows: list[list[float]] = []
+        for time_index in range(mag.shape[1]):
+            frame_mag = mag[:, time_index]
+            frame_max = max(float(np.max(frame_mag)), np.finfo(np.float64).tiny)
+            peaks = _frame_peak_rows(mag[:, time_index], freqs_hz, threshold_db=-20.0, max_peaks=64)
+            if not peaks:
+                continue
+
+            peak_bins = np.asarray([item[0] for item in peaks], dtype=np.int64)
+            peak_freqs = np.asarray([item[1] for item in peaks], dtype=np.float64)
+            peak_values = np.asarray([item[2] for item in peaks], dtype=np.float64)
+
+            if carrier_freqs is None:
+                carrier_candidates = [(float(freq), float(value)) for freq, value in zip(peak_freqs.tolist(), peak_values.tolist(), strict=True)]
+            else:
+                carrier_candidates = []
+                for freq in carrier_freqs.tolist():
+                    carrier_idx = int(np.argmin(np.abs(peak_freqs - freq)))
+                    if abs(float(peak_freqs[carrier_idx]) - float(freq)) <= tolerance_hz_v:
+                        carrier_candidates.append((float(peak_freqs[carrier_idx]), float(peak_values[carrier_idx])))
+
+            for carrier_freq_hz, carrier_value in carrier_candidates:
+                left_mask = peak_freqs < carrier_freq_hz
+                right_mask = peak_freqs > carrier_freq_hz
+                if spacing_hz_v is None and (not np.any(left_mask) or not np.any(right_mask)):
+                    continue
+
+                left_freqs = peak_freqs[left_mask]
+                left_values = peak_values[left_mask]
+                right_freqs = peak_freqs[right_mask]
+                right_values = peak_values[right_mask]
+
+                best_row: list[float] | None = None
+                best_key: tuple[float, float] | None = None
+
+                if spacing_hz_v is not None:
+                    target_left = carrier_freq_hz - spacing_hz_v
+                    target_right = carrier_freq_hz + spacing_hz_v
+                    left_bin = int(np.argmin(np.abs(freqs_hz - target_left)))
+                    right_bin = int(np.argmin(np.abs(freqs_hz - target_right)))
+                    left_freq = float(freqs_hz[left_bin])
+                    right_freq = float(freqs_hz[right_bin])
+                    if abs(left_freq - target_left) <= tolerance_hz_v and abs(right_freq - target_right) <= tolerance_hz_v:
+                        left_value = float(frame_mag[left_bin])
+                        right_value = float(frame_mag[right_bin])
+                        left_db = 20.0 * np.log10(max(left_value, np.finfo(np.float64).tiny) / frame_max)
+                        right_db = 20.0 * np.log10(max(right_value, np.finfo(np.float64).tiny) / frame_max)
+                        if left_db >= -20.0 and right_db >= -20.0:
+                            spacing_left = carrier_freq_hz - left_freq
+                            spacing_right = right_freq - carrier_freq_hz
+                            symmetry_error = abs(spacing_left - spacing_right)
+                            score = left_value + right_value
+                            best_row = [
+                                float(time_index),
+                                carrier_freq_hz,
+                                0.5 * (spacing_left + spacing_right),
+                                left_freq,
+                                right_freq,
+                                symmetry_error,
+                                carrier_value,
+                                score,
+                            ]
+                            best_key = (symmetry_error, -score)
+                else:
+                    for li in range(left_freqs.shape[0]):
+                        for ri in range(right_freqs.shape[0]):
+                            spacing_left = carrier_freq_hz - float(left_freqs[li])
+                            spacing_right = float(right_freqs[ri]) - carrier_freq_hz
+                            symmetry_error = abs(spacing_left - spacing_right)
+                            if symmetry_error > tolerance_hz_v:
+                                continue
+                            score = float(left_values[li] + right_values[ri])
+                            candidate_row = [
+                                float(time_index),
+                                carrier_freq_hz,
+                                0.5 * (spacing_left + spacing_right),
+                                float(left_freqs[li]),
+                                float(right_freqs[ri]),
+                                symmetry_error,
+                                carrier_value,
+                                score,
+                            ]
+                            candidate_key = (symmetry_error, -score)
+                            if best_key is None or candidate_key < best_key:
+                                best_key = candidate_key
+                                best_row = candidate_row
+
+                if best_row is not None:
+                    rows.append(best_row)
+
+        if rows:
+            table = np.asarray(rows, dtype=np.float64)
+            order = np.lexsort((table[:, 1], table[:, 0]))
+            table = table[order]
+        else:
+            table = np.empty((0, 8), dtype=np.float64)
+
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="sideband_detect",
+            fs=fs_val,
+            axis_time=None,
+            units="sideband-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "time_index",
+                    "carrier_freq_hz",
+                    "spacing_hz",
+                    "left_freq_hz",
+                    "right_freq_hz",
+                    "symmetry_error_hz",
+                    "carrier_value_linear",
+                    "pair_score_linear",
+                ],
+                "source_units": meta.get("units", "normalized"),
+                "carrier_ref": carrier_ref,
+                "spacing_hz": spacing_hz_v,
+                "tolerance_hz": tolerance_hz_v,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
     except Exception as exc:
         return safe_error_payload(exc)
 

@@ -45,6 +45,7 @@ from acoustic_mcp.services import (
     list_files,
     log_mel_spectrogram,
     overlap_add,
+    partial_track,
     peak,
     peak_to_peak,
     read_text,
@@ -56,7 +57,9 @@ from acoustic_mcp.services import (
     rms,
     sample_to_time,
     scalar_to_text,
+    sideband_detect,
     spl,
+    spectral_peak_pick,
     spectrogram,
     sos_apply,
     stft,
@@ -328,6 +331,97 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(coh)))
         self.assertGreater(float(np.abs(pxy[tone_bin])), float(np.median(np.abs(pxy))))
         self.assertGreater(float(coh[tone_bin]), 0.9)
+
+    def test_spectral_peak_pick_detects_known_lines(self) -> None:
+        fs = 8000.0
+        S = np.full((9, 3), 0.01, dtype=np.float64)
+        S[2, 0] = 10.0
+        S[5, 0] = 4.0
+        S[4, 1] = 8.0
+        S[6, 2] = 6.0
+
+        S_path = self.tmp_path / "S_peaks.npy"
+        peaks_path = self.tmp_path / "peaks.npy"
+        np.save(S_path, S)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power")
+
+        result = spectral_peak_pick(
+            S_ref=to_uri(S_path),
+            out_ref=to_uri(peaks_path),
+            fs=fs,
+            threshold_db=-12.0,
+            max_peaks=2,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 4)
+
+        peaks = np.load(peaks_path)
+        self.assertEqual(peaks.shape, (4, 5))
+        self.assertTrue(np.allclose(peaks[:, 0], np.array([0.0, 0.0, 1.0, 2.0])))
+        self.assertTrue(np.allclose(peaks[:, 2], np.array([1000.0, 2500.0, 2000.0, 3000.0])))
+
+        meta = json.loads(Path(str(peaks_path) + ".meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["columns"], ["time_index", "bin_index", "freq_hz", "value_linear", "level_db_rel_frame"])
+
+    def test_partial_track_links_peaks_across_frames(self) -> None:
+        fs = 8000.0
+        S = np.full((17, 4), 0.01, dtype=np.float64)
+        for time_index, bin_index in enumerate([4, 5, 6, 5]):
+            S[bin_index, time_index] = 10.0
+            S[10, time_index] = 6.0
+
+        S_path = self.tmp_path / "S_tracks.npy"
+        tracks_path = self.tmp_path / "tracks.npy"
+        np.save(S_path, S)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power")
+
+        result = partial_track(S_ref=to_uri(S_path), out_ref=to_uri(tracks_path), fs=fs)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["track_count"], 2)
+
+        tracks = np.load(tracks_path)
+        self.assertEqual(tracks.shape, (8, 5))
+
+        unique_track_ids, counts = np.unique(tracks[:, 0].astype(np.int64), return_counts=True)
+        self.assertEqual(unique_track_ids.tolist(), [0, 1])
+        self.assertEqual(counts.tolist(), [4, 4])
+
+        moving_track = tracks[tracks[:, 0] == 0][:, 2]
+        stable_track = tracks[tracks[:, 0] == 1][:, 2]
+        self.assertEqual(moving_track.tolist(), [4.0, 5.0, 6.0, 5.0])
+        self.assertEqual(stable_track.tolist(), [10.0, 10.0, 10.0, 10.0])
+
+    def test_sideband_detect_finds_symmetric_pair(self) -> None:
+        fs = 8000.0
+        n_fft = 160
+        n_bins = (n_fft // 2) + 1
+        S = np.full((n_bins, 2), 0.01, dtype=np.float64)
+        for time_index in range(2):
+            S[19, time_index] = 4.0
+            S[20, time_index] = 10.0
+            S[21, time_index] = 4.0
+
+        S_path = self.tmp_path / "S_sidebands.npy"
+        sidebands_path = self.tmp_path / "sidebands.npy"
+        np.save(S_path, S)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power")
+
+        result = sideband_detect(
+            S_ref=to_uri(S_path),
+            out_ref=to_uri(sidebands_path),
+            fs=fs,
+            spacing_hz=50.0,
+            tolerance_hz=1.0,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 2)
+
+        sidebands = np.load(sidebands_path)
+        self.assertEqual(sidebands.shape, (2, 8))
+        self.assertTrue(np.allclose(sidebands[:, 1], 1000.0))
+        self.assertTrue(np.allclose(sidebands[:, 2], 50.0))
+        self.assertTrue(np.allclose(sidebands[:, 3], 950.0))
+        self.assertTrue(np.allclose(sidebands[:, 4], 1050.0))
 
     def test_stft_and_istft_roundtrip(self) -> None:
         fs = 16000.0
@@ -716,6 +810,9 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("fft\t", output)
         self.assertIn("coherence\t", output)
         self.assertIn("instantaneous_frequency\t", output)
+        self.assertIn("spectral_peak_pick\t", output)
+        self.assertIn("partial_track\t", output)
+        self.assertIn("sideband_detect\t", output)
         self.assertIn("write_text\t", output)
 
     def test_list_files_non_recursive(self) -> None:
