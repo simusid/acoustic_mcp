@@ -17,6 +17,20 @@ import chat_app
 
 
 class ChatAppTests(unittest.TestCase):
+    def test_chat_route_allows_missing_response_id(self) -> None:
+        response = SimpleNamespace(output_text="Completed analysis", output=[])
+
+        with patch.object(chat_app, "_get_client_and_model", return_value=(object(), "gpt-test")):
+            with patch.object(chat_app, "_chat_with_remote_mcp", return_value=response):
+                with patch.dict(chat_app.os.environ, {"OPENAI_TOOL_MODE": "mcp"}, clear=False):
+                    with chat_app.app.test_client() as client:
+                        result = client.post("/chat", json={"message": "Analyze this file"})
+
+        self.assertEqual(result.status_code, 200)
+        payload = result.get_json()
+        self.assertEqual(payload["reply"], "Completed analysis")
+        self.assertIsNone(payload["response_id"])
+
     def test_mcp_tool_uses_discovered_tool_catalog(self) -> None:
         discovered = [{"name": "wav_sample_rate"}, {"name": "lofar_spectrogram"}, {"name": "cfar_detect"}]
 

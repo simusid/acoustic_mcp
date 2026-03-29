@@ -208,6 +208,7 @@ PAGE_HTML = """
         div.textContent = `${role === 'user' ? 'You' : 'Assistant'}: ${text}`;
         chatEl.appendChild(div);
         chatEl.scrollTop = chatEl.scrollHeight;
+        return div;
       }
 
       async function loadHistory() {
@@ -225,6 +226,7 @@ PAGE_HTML = """
         append('user', message);
         messageEl.value = '';
         sendEl.disabled = true;
+        const pending = append('assistant', 'Working...');
 
         try {
           const r = await fetch('/chat', {
@@ -232,14 +234,24 @@ PAGE_HTML = """
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ message })
           });
-          const data = await r.json();
+          const raw = await r.text();
+          let data = null;
+          try {
+            data = JSON.parse(raw);
+          } catch (err) {
+            throw new Error(raw || String(err));
+          }
           if (!r.ok) {
-            errorEl.textContent = data.error || 'Request failed';
+            const message = (data && data.error) ? data.error : 'Request failed';
+            pending.textContent = `Assistant: Request failed: ${message}`;
+            errorEl.textContent = message;
             return;
           }
-          append('assistant', data.reply);
+          pending.textContent = `Assistant: ${data.reply}`;
         } catch (err) {
-          errorEl.textContent = String(err);
+          const message = String(err);
+          pending.textContent = `Assistant: Request failed: ${message}`;
+          errorEl.textContent = message;
         } finally {
           sendEl.disabled = false;
           messageEl.focus();
@@ -686,7 +698,7 @@ def chat() -> Any:
     history.append({"role": "assistant", "content": reply})
     session["history"] = history
 
-    return jsonify({"reply": reply, "response_id": response.id})
+    return jsonify({"reply": reply, "response_id": getattr(response, "id", None)})
 
 
 if __name__ == "__main__":
