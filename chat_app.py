@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from openai import OpenAI
 
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "dev-only-secret-change-me")
+app.logger.setLevel(logging.INFO)
 
 SYSTEM_PROMPT = (
     "You are an acoustic DSP assistant. Use the connected MCP tools whenever the user asks for "
@@ -172,6 +174,7 @@ PAGE_HTML = """
       function append(role, text) {
         const div = document.createElement('div');
         div.className = `msg ${role}`;
+        // TODO: Add MathJax rendering for assistant messages that include LaTeX math.
         div.textContent = `${role === 'user' ? 'You' : 'Assistant'}: ${text}`;
         chatEl.appendChild(div);
         chatEl.scrollTop = chatEl.scrollHeight;
@@ -348,6 +351,22 @@ def _mcp_server_url() -> str:
     return os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp").strip()
 
 
+def _log_mcp_function_call(name: str) -> None:
+    if name:
+        app.logger.info("Calling MCP function: %s", name)
+
+
+def _log_native_mcp_calls(response: Any) -> None:
+    for item in getattr(response, "output", []) or []:
+        item_type = str(getattr(item, "type", "") or "").lower()
+        name = getattr(item, "name", "") or getattr(item, "tool_name", "")
+        server_label = str(getattr(item, "server_label", "") or "")
+        if not name:
+            continue
+        if "mcp" in item_type or server_label == "acoustic_mcp":
+            _log_mcp_function_call(str(name))
+
+
 def _is_function_tools_only_error(exc: Exception) -> bool:
     text = str(exc).lower()
     return "tool must be 'function'" in text or 'tool must be "function"' in text
@@ -374,6 +393,7 @@ async def _call_mcp_tool_async(server_url: str, name: str, arguments: dict[str, 
 
 
 def _call_mcp_tool(server_url: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    _log_mcp_function_call(name)
     return anyio.run(_call_mcp_tool_async, server_url, name, arguments)
 
 
@@ -418,12 +438,14 @@ def _history_to_input(history: list[dict[str, str]]) -> list[dict[str, str]]:
 
 
 def _chat_with_remote_mcp(client: OpenAI, model: str, input_items: list[dict[str, str]]) -> Any:
-    return client.responses.create(
+    response = client.responses.create(
         model=model,
         input=input_items,
         tools=[_mcp_tool()],
         tool_choice="auto",
     )
+    _log_native_mcp_calls(response)
+    return response
 
 
 def _chat_with_function_bridge(
