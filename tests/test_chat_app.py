@@ -56,6 +56,8 @@ class ChatAppTests(unittest.TestCase):
             {"x_ref": "file:///tmp/input.npy"},
         )
         self.assertIn("Calling MCP function: rfft", captured.output[0])
+        self.assertTrue(any("MCP tool start: rfft" in line for line in captured.output))
+        self.assertTrue(any("MCP tool success: rfft" in line for line in captured.output))
 
     def test_chat_with_remote_mcp_logs_native_mcp_call_names(self) -> None:
         response = SimpleNamespace(

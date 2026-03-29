@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -398,6 +399,16 @@ def _log_mcp_function_call(name: str) -> None:
         app.logger.info("Calling MCP function: %s", name)
 
 
+def _summarize_for_log(value: Any, max_chars: int = 240) -> str:
+    try:
+        text = json.dumps(value, default=str, sort_keys=True)
+    except Exception:
+        text = repr(value)
+    if len(text) > max_chars:
+        return text[: max_chars - 3] + "..."
+    return text
+
+
 def _log_native_mcp_calls(response: Any) -> None:
     for item in getattr(response, "output", []) or []:
         item_type = str(getattr(item, "type", "") or "").lower()
@@ -457,7 +468,41 @@ async def _call_mcp_tool_async(server_url: str, name: str, arguments: dict[str, 
 
 def _call_mcp_tool(server_url: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     _log_mcp_function_call(name)
-    return anyio.run(_call_mcp_tool_async, server_url, name, arguments)
+    app.logger.info("MCP tool start: %s args=%s", name, _summarize_for_log(arguments))
+    started = time.perf_counter()
+    try:
+        result = anyio.run(_call_mcp_tool_async, server_url, name, arguments)
+    except Exception:
+        elapsed = time.perf_counter() - started
+        app.logger.exception("MCP tool exception: %s elapsed=%.2fs", name, elapsed)
+        raise
+
+    elapsed = time.perf_counter() - started
+    payload = _tool_payload(result)
+    if isinstance(payload, dict) and payload.get("ok") is True:
+        app.logger.info(
+            "MCP tool success: %s elapsed=%.2fs result=%s",
+            name,
+            elapsed,
+            _summarize_for_log(
+                {
+                    "out_ref": payload.get("out_ref"),
+                    "text_ref": payload.get("text_ref"),
+                    "answer_ref": payload.get("answer_ref"),
+                    "warnings": payload.get("warnings", []),
+                }
+            ),
+        )
+    elif isinstance(payload, dict) and payload.get("ok") is False:
+        app.logger.warning(
+            "MCP tool error: %s elapsed=%.2fs error=%s",
+            name,
+            elapsed,
+            _summarize_for_log(payload.get("error", payload)),
+        )
+    else:
+        app.logger.info("MCP tool complete: %s elapsed=%.2fs", name, elapsed)
+    return result
 
 
 def _function_tools_from_mcp(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -527,7 +572,8 @@ def _chat_with_function_bridge(
     response = None
     tool_text_outputs: list[str] = []
 
-    for _ in range(max_tool_rounds):
+    for round_idx in range(max_tool_rounds):
+        app.logger.info("Function-bridge round %d/%d: requesting model response", round_idx + 1, max_tool_rounds)
         response = client.responses.create(
             model=model,
             input=working_input,
@@ -537,7 +583,14 @@ def _chat_with_function_bridge(
 
         calls = _response_function_calls(response)
         if not calls:
+            app.logger.info("Function-bridge round %d/%d: no tool calls requested", round_idx + 1, max_tool_rounds)
             break
+        app.logger.info(
+            "Function-bridge round %d/%d: model requested %d tool call(s)",
+            round_idx + 1,
+            max_tool_rounds,
+            len(calls),
+        )
 
         tool_results: list[dict[str, Any]] = []
         round_text_outputs: list[str] = []
@@ -568,9 +621,16 @@ def _chat_with_function_bridge(
             )
 
         if not tool_results:
+            app.logger.info("Function-bridge round %d/%d: no executable tool results", round_idx + 1, max_tool_rounds)
             break
         if round_text_outputs:
             tool_text_outputs.extend(round_text_outputs)
+            app.logger.info(
+                "Function-bridge round %d/%d: collected %d text artifact(s)",
+                round_idx + 1,
+                max_tool_rounds,
+                len(round_text_outputs),
+            )
 
         message_content = (
             "Use these MCP tool results to continue answering the user's request:\n"
@@ -587,10 +647,17 @@ def _chat_with_function_bridge(
                 "content": message_content,
             }
         )
+        app.logger.info(
+            "Function-bridge round %d/%d: returned %d tool result(s) to model",
+            round_idx + 1,
+            max_tool_rounds,
+            len(tool_results),
+        )
 
     if response is None:
         raise RuntimeError("No response received from model")
     if _response_function_calls(response) or not _extract_text(response).strip():
+        app.logger.info("Function-bridge: requesting final synthesis response with tools disabled")
         response = client.responses.create(
             model=model,
             input=working_input,
