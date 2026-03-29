@@ -174,6 +174,34 @@ def _uri_from_path(path: Path) -> str:
     return f"file://{path}"
 
 
+def _complex_dtype_for_input(x: np.ndarray) -> np.dtype[np.complexfloating[Any, Any]]:
+    return np.dtype(np.complex64 if x.dtype in {np.dtype(np.float32), np.dtype(np.complex64)} else np.complex128)
+
+
+def _apply_binary_time_axis(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    axis_x: int,
+    axis_y: int,
+    func: Any,
+) -> np.ndarray:
+    x_t = np.moveaxis(x, axis_x, -1)
+    y_t = np.moveaxis(y, axis_y, -1)
+    if x_t.shape[:-1] != y_t.shape[:-1]:
+        raise ToolError("E_SHAPE_MISMATCH", "inputs must match on non-time axes", {"x_shape": list(x.shape), "y_shape": list(y.shape)})
+
+    x_flat = x_t.reshape(-1, x_t.shape[-1])
+    y_flat = y_t.reshape(-1, y_t.shape[-1])
+    rows = [np.asarray(func(a, b)) for a, b in zip(x_flat, y_flat, strict=True)]
+    if rows:
+        out = np.stack(rows, axis=0)
+        out = out.reshape(x_t.shape[:-1] + (out.shape[-1],))
+    else:
+        out = np.empty(x_t.shape[:-1] + (0,), dtype=x.dtype)
+    return np.moveaxis(out, -1, axis_x)
+
+
 def _pad_width_last(ndim: int, left: int, right: int) -> list[tuple[int, int]]:
     return [(0, 0)] * (ndim - 1) + [(left, right)]
 
@@ -591,6 +619,50 @@ def rfftfreq(*, n: int, fs: float, out_ref: str | None = None) -> dict[str, Any]
             axis_time=None,
             units="Hz",
             channels=[],
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def fft(*, x_ref: str, out_ref: str, n: int | None = None, axis: int = -1, norm: str = "backward") -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        axis_n = _normalize_axis(axis, x.ndim)
+        n_use = None if n is None else _validate_positive_int("n", n, 1)
+        norm_use = _validate_fft_norm(norm)
+        X = np.fft.fft(x, n=n_use, axis=axis_n, norm=norm_use)
+        X = X.astype(_complex_dtype_for_input(x), copy=False)
+
+        return write_array_result(
+            array=X,
+            out_ref=out_ref,
+            tool="fft",
+            fs=meta.get("fs"),
+            axis_time=meta.get("axis_time", -1),
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def ifft(*, X_ref: str, out_ref: str, n: int | None = None, axis: int = -1, norm: str = "backward") -> dict[str, Any]:
+    try:
+        X, meta = load_array(X_ref, "X_ref")
+        axis_n = _normalize_axis(axis, X.ndim)
+        n_use = None if n is None else _validate_positive_int("n", n, 1)
+        norm_use = _validate_fft_norm(norm)
+        x = np.fft.ifft(X, n=n_use, axis=axis_n, norm=norm_use)
+        x = x.astype(_complex_dtype_for_input(X), copy=False)
+
+        return write_array_result(
+            array=x,
+            out_ref=out_ref,
+            tool="ifft",
+            fs=meta.get("fs"),
+            axis_time=meta.get("axis_time", -1),
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
         )
     except Exception as exc:
         return safe_error_payload(exc)
@@ -1089,6 +1161,108 @@ def welch_psd(
         return safe_error_payload(exc)
 
 
+def csd(
+    *,
+    x_ref: str,
+    y_ref: str,
+    out_ref: str,
+    fs: float,
+    nperseg: int,
+    noverlap: int | None = None,
+    window: str = "hann",
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        y, y_meta = load_array(y_ref, "y_ref")
+        axis_x = -1 if meta.get("axis_time") is None else _normalize_axis(meta.get("axis_time", -1), x.ndim)
+        axis_y = -1 if y_meta.get("axis_time") is None else _normalize_axis(y_meta.get("axis_time", -1), y.ndim)
+        x_time_last = np.moveaxis(x, axis_x, -1)
+        y_time_last = np.moveaxis(y, axis_y, -1)
+        if x_time_last.ndim != y_time_last.ndim or x_time_last.shape[:-1] != y_time_last.shape[:-1]:
+            raise ToolError("E_SHAPE_MISMATCH", "x_ref and y_ref must match on non-time axes", {"x_shape": list(x.shape), "y_shape": list(y.shape)})
+
+        fs_val = _resolve_fs(fs, {})
+        nperseg_i = _validate_positive_int("nperseg", nperseg, 1)
+        noverlap_i = 0 if noverlap is None else _validate_positive_int("noverlap", noverlap, 0)
+        if noverlap_i >= nperseg_i:
+            raise ToolError("E_PARAM_RANGE", "noverlap must be < nperseg", {"noverlap": noverlap_i, "nperseg": nperseg_i})
+
+        _, pxy = spsig.csd(
+            x_time_last,
+            y_time_last,
+            fs=fs_val,
+            window=window,
+            nperseg=nperseg_i,
+            noverlap=noverlap_i,
+            return_onesided=True,
+            axis=-1,
+        )
+        pxy = np.asarray(pxy).astype(_complex_dtype_for_input(np.asarray(pxy)), copy=False)
+        return write_array_result(
+            array=pxy,
+            out_ref=out_ref,
+            tool="csd",
+            fs=fs_val,
+            axis_time=None,
+            units="cross-power/Hz",
+            channels=meta.get("channels", "mono"),
+        )
+    except ValueError as exc:
+        return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid CSD configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def coherence(
+    *,
+    x_ref: str,
+    y_ref: str,
+    out_ref: str,
+    fs: float,
+    nperseg: int,
+    noverlap: int | None = None,
+    window: str = "hann",
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        y, y_meta = load_array(y_ref, "y_ref")
+        axis_x = -1 if meta.get("axis_time") is None else _normalize_axis(meta.get("axis_time", -1), x.ndim)
+        axis_y = -1 if y_meta.get("axis_time") is None else _normalize_axis(y_meta.get("axis_time", -1), y.ndim)
+        x_time_last = np.moveaxis(x, axis_x, -1)
+        y_time_last = np.moveaxis(y, axis_y, -1)
+        if x_time_last.ndim != y_time_last.ndim or x_time_last.shape[:-1] != y_time_last.shape[:-1]:
+            raise ToolError("E_SHAPE_MISMATCH", "x_ref and y_ref must match on non-time axes", {"x_shape": list(x.shape), "y_shape": list(y.shape)})
+
+        fs_val = _resolve_fs(fs, {})
+        nperseg_i = _validate_positive_int("nperseg", nperseg, 1)
+        noverlap_i = 0 if noverlap is None else _validate_positive_int("noverlap", noverlap, 0)
+        if noverlap_i >= nperseg_i:
+            raise ToolError("E_PARAM_RANGE", "noverlap must be < nperseg", {"noverlap": noverlap_i, "nperseg": nperseg_i})
+
+        _, coh = spsig.coherence(
+            x_time_last,
+            y_time_last,
+            fs=fs_val,
+            window=window,
+            nperseg=nperseg_i,
+            noverlap=noverlap_i,
+            axis=-1,
+        )
+        return write_array_result(
+            array=np.asarray(coh, dtype=np.float64),
+            out_ref=out_ref,
+            tool="coherence",
+            fs=fs_val,
+            axis_time=None,
+            units="coherence",
+            channels=meta.get("channels", "mono"),
+        )
+    except ValueError as exc:
+        return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid coherence configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def spl(
     *,
     x_ref: str,
@@ -1543,6 +1717,202 @@ def decimate(
         )
     except ValueError as exc:
         return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid decimate configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def correlate(
+    *,
+    x_ref: str,
+    y_ref: str,
+    out_ref: str,
+    mode: str = "full",
+    method: str = "auto",
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        y, y_meta = load_array(y_ref, "y_ref")
+        if x.ndim != y.ndim:
+            raise ToolError("E_SHAPE_MISMATCH", "x_ref and y_ref must have the same rank", {"x_shape": list(x.shape), "y_shape": list(y.shape)})
+        if mode not in {"full", "same", "valid"}:
+            raise ToolError("E_PARAM_RANGE", "mode must be full|same|valid", {"mode": mode})
+        if method not in {"auto", "direct", "fft"}:
+            raise ToolError("E_PARAM_RANGE", "method must be auto|direct|fft", {"method": method})
+
+        axis_x = -1 if meta.get("axis_time") is None else _normalize_axis(meta.get("axis_time", -1), x.ndim)
+        axis_y = -1 if y_meta.get("axis_time") is None else _normalize_axis(y_meta.get("axis_time", -1), y.ndim)
+        corr = _apply_binary_time_axis(
+            x,
+            y,
+            axis_x=axis_x,
+            axis_y=axis_y,
+            func=lambda a, b: spsig.correlate(a, b, mode=mode, method=method),
+        )
+        return write_array_result(
+            array=np.asarray(corr),
+            out_ref=out_ref,
+            tool="correlate",
+            fs=meta.get("fs"),
+            axis_time=axis_x,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def xcorr_normalized(
+    *,
+    x_ref: str,
+    y_ref: str,
+    out_ref: str,
+    max_lag: int | None = None,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        y, y_meta = load_array(y_ref, "y_ref")
+        if x.ndim != y.ndim:
+            raise ToolError("E_SHAPE_MISMATCH", "x_ref and y_ref must have the same rank", {"x_shape": list(x.shape), "y_shape": list(y.shape)})
+
+        max_lag_i = None if max_lag is None else _validate_positive_int("max_lag", max_lag, 0)
+        axis_x = -1 if meta.get("axis_time") is None else _normalize_axis(meta.get("axis_time", -1), x.ndim)
+        axis_y = -1 if y_meta.get("axis_time") is None else _normalize_axis(y_meta.get("axis_time", -1), y.ndim)
+
+        def _corr(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+            corr = spsig.correlate(a, b, mode="full", method="auto").astype(np.float64, copy=False)
+            denom = float(np.sqrt(np.sum(np.abs(a) ** 2) * np.sum(np.abs(b) ** 2)))
+            if denom > np.finfo(np.float64).tiny:
+                corr = corr / denom
+            else:
+                corr = np.zeros_like(corr)
+
+            if max_lag_i is not None:
+                lags = np.arange(-(b.shape[0] - 1), a.shape[0], dtype=np.int64)
+                corr = corr[np.abs(lags) <= max_lag_i]
+            return corr
+
+        corr = _apply_binary_time_axis(x, y, axis_x=axis_x, axis_y=axis_y, func=_corr)
+        return write_array_result(
+            array=np.asarray(corr, dtype=np.float64),
+            out_ref=out_ref,
+            tool="xcorr_normalized",
+            fs=meta.get("fs"),
+            axis_time=axis_x,
+            units="normalized-correlation",
+            channels=meta.get("channels", "mono"),
+            extra_meta={"max_lag": max_lag_i},
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def hilbert(*, x_ref: str, out_ref: str, axis: int = -1) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "hilbert input must be real-valued", {"dtype": str(x.dtype)})
+
+        axis_n = _normalize_axis(axis, x.ndim)
+        xa = spsig.hilbert(x, axis=axis_n)
+        xa = xa.astype(_complex_dtype_for_input(x), copy=False)
+        return write_array_result(
+            array=xa,
+            out_ref=out_ref,
+            tool="hilbert",
+            fs=meta.get("fs"),
+            axis_time=meta.get("axis_time", -1),
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def instantaneous_amplitude(*, xa_ref: str, out_ref: str, axis: int = -1) -> dict[str, Any]:
+    try:
+        xa, meta = load_array(xa_ref, "xa_ref")
+        _normalize_axis(axis, xa.ndim)
+        amp = np.abs(xa).astype(np.float64, copy=False)
+        return write_array_result(
+            array=amp,
+            out_ref=out_ref,
+            tool="instantaneous_amplitude",
+            fs=meta.get("fs"),
+            axis_time=meta.get("axis_time", -1),
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def instantaneous_phase(
+    *,
+    xa_ref: str,
+    out_ref: str,
+    axis: int = -1,
+    unwrap: bool = True,
+) -> dict[str, Any]:
+    try:
+        xa, meta = load_array(xa_ref, "xa_ref")
+        axis_n = _normalize_axis(axis, xa.ndim)
+        phase = np.angle(xa)
+        if unwrap:
+            phase = np.unwrap(phase, axis=axis_n)
+        phase = phase.astype(np.float64, copy=False)
+        return write_array_result(
+            array=phase,
+            out_ref=out_ref,
+            tool="instantaneous_phase",
+            fs=meta.get("fs"),
+            axis_time=meta.get("axis_time", -1),
+            units="rad",
+            channels=meta.get("channels", "mono"),
+            extra_meta={"unwrapped": bool(unwrap)},
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def instantaneous_frequency(
+    *,
+    xa_ref: str,
+    out_ref: str,
+    fs: float,
+    axis: int = -1,
+    diff_method: str = "central",
+) -> dict[str, Any]:
+    try:
+        xa, meta = load_array(xa_ref, "xa_ref")
+        axis_n = _normalize_axis(axis, xa.ndim)
+        fs_val = _resolve_fs(fs, {})
+        method = str(diff_method).strip().lower()
+        if method not in {"central", "forward", "backward"}:
+            raise ToolError("E_PARAM_RANGE", "diff_method must be central|forward|backward", {"diff_method": diff_method})
+
+        phase = np.unwrap(np.angle(xa), axis=axis_n)
+        if method == "central":
+            dphi_dt = np.gradient(phase, 1.0 / fs_val, axis=axis_n, edge_order=1)
+        elif method == "forward":
+            tail = np.take(phase, [-1], axis=axis_n)
+            dphi = np.diff(phase, axis=axis_n, append=tail)
+            dphi_dt = dphi * fs_val
+        else:
+            head = np.take(phase, [0], axis=axis_n)
+            dphi = np.diff(phase, axis=axis_n, prepend=head)
+            dphi_dt = dphi * fs_val
+
+        inst_freq = (dphi_dt / (2.0 * np.pi)).astype(np.float64, copy=False)
+        return write_array_result(
+            array=inst_freq,
+            out_ref=out_ref,
+            tool="instantaneous_frequency",
+            fs=fs_val,
+            axis_time=meta.get("axis_time", -1),
+            units="Hz",
+            channels=meta.get("channels", "mono"),
+            extra_meta={"diff_method": method},
+        )
     except Exception as exc:
         return safe_error_payload(exc)
 

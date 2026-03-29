@@ -10,16 +10,25 @@ from mcp.server.fastmcp import FastMCP
 from .services import (
     bin_to_freq,
     clip,
+    coherence,
+    correlate,
+    csd,
     db_amplitude,
     decimate,
+    fft,
     fftfreq,
     fir_apply,
     fir_design,
     freq_to_bin,
     frame,
     gcc_phat,
+    hilbert,
     iir_apply,
     iir_design,
+    ifft,
+    instantaneous_amplitude,
+    instantaneous_frequency,
+    instantaneous_phase,
     irfft,
     istft,
     list_files,
@@ -50,6 +59,7 @@ from .services import (
     write_text,
     write_mp3,
     write_wav,
+    xcorr_normalized,
 )
 
 mcp = FastMCP("acoustic-mcp")
@@ -70,6 +80,18 @@ async def _list_registered_tools() -> list[tuple[str, str]]:
 def tool_fftfreq(n: int, fs: float, out_ref: str | None = None) -> dict:
     """Compute FFT bin frequencies and optionally write them to out_ref."""
     return fftfreq(n=n, fs=fs, out_ref=out_ref)
+
+
+@mcp.tool(name="fft")
+def tool_fft(x_ref: str, out_ref: str, n: int | None = None, axis: int = -1, norm: str = "backward") -> dict:
+    """Compute a complex FFT."""
+    return fft(x_ref=x_ref, out_ref=out_ref, n=n, axis=axis, norm=norm)
+
+
+@mcp.tool(name="ifft")
+def tool_ifft(X_ref: str, out_ref: str, n: int | None = None, axis: int = -1, norm: str = "backward") -> dict:
+    """Compute a complex inverse FFT."""
+    return ifft(X_ref=X_ref, out_ref=out_ref, n=n, axis=axis, norm=norm)
 
 
 @mcp.tool(name="rfftfreq")
@@ -270,6 +292,42 @@ def tool_welch_psd(
     )
 
 
+@mcp.tool(name="csd")
+def tool_csd(
+    x_ref: str,
+    y_ref: str,
+    out_ref: str,
+    fs: float,
+    nperseg: int,
+    noverlap: int | None = None,
+    window: str = "hann",
+) -> dict:
+    """Estimate cross spectral density via Welch averaging."""
+    return csd(x_ref=x_ref, y_ref=y_ref, out_ref=out_ref, fs=fs, nperseg=nperseg, noverlap=noverlap, window=window)
+
+
+@mcp.tool(name="coherence")
+def tool_coherence(
+    x_ref: str,
+    y_ref: str,
+    out_ref: str,
+    fs: float,
+    nperseg: int,
+    noverlap: int | None = None,
+    window: str = "hann",
+) -> dict:
+    """Estimate magnitude-squared coherence."""
+    return coherence(
+        x_ref=x_ref,
+        y_ref=y_ref,
+        out_ref=out_ref,
+        fs=fs,
+        nperseg=nperseg,
+        noverlap=noverlap,
+        window=window,
+    )
+
+
 @mcp.tool(name="fir_apply")
 def tool_fir_apply(x_ref: str, h_ref: str, out_ref: str, mode: str = "same") -> dict:
     """Apply FIR filter coefficients by convolution."""
@@ -365,6 +423,48 @@ def tool_decimate(
 ) -> dict:
     """Downsample after anti-alias filtering."""
     return decimate(x_ref=x_ref, out_ref=out_ref, factor=factor, axis=axis, ftype=ftype, zero_phase=zero_phase)
+
+
+@mcp.tool(name="correlate")
+def tool_correlate(x_ref: str, y_ref: str, out_ref: str, mode: str = "full", method: str = "auto") -> dict:
+    """Correlate two time series along their time axis."""
+    return correlate(x_ref=x_ref, y_ref=y_ref, out_ref=out_ref, mode=mode, method=method)
+
+
+@mcp.tool(name="xcorr_normalized")
+def tool_xcorr_normalized(x_ref: str, y_ref: str, out_ref: str, max_lag: int | None = None) -> dict:
+    """Compute normalized cross-correlation."""
+    return xcorr_normalized(x_ref=x_ref, y_ref=y_ref, out_ref=out_ref, max_lag=max_lag)
+
+
+@mcp.tool(name="hilbert")
+def tool_hilbert(x_ref: str, out_ref: str, axis: int = -1) -> dict:
+    """Compute analytic signal via Hilbert transform."""
+    return hilbert(x_ref=x_ref, out_ref=out_ref, axis=axis)
+
+
+@mcp.tool(name="instantaneous_amplitude")
+def tool_instantaneous_amplitude(xa_ref: str, out_ref: str, axis: int = -1) -> dict:
+    """Compute amplitude envelope from an analytic signal."""
+    return instantaneous_amplitude(xa_ref=xa_ref, out_ref=out_ref, axis=axis)
+
+
+@mcp.tool(name="instantaneous_phase")
+def tool_instantaneous_phase(xa_ref: str, out_ref: str, axis: int = -1, unwrap: bool = True) -> dict:
+    """Compute instantaneous phase from an analytic signal."""
+    return instantaneous_phase(xa_ref=xa_ref, out_ref=out_ref, axis=axis, unwrap=unwrap)
+
+
+@mcp.tool(name="instantaneous_frequency")
+def tool_instantaneous_frequency(
+    xa_ref: str,
+    out_ref: str,
+    fs: float,
+    axis: int = -1,
+    diff_method: str = "central",
+) -> dict:
+    """Estimate instantaneous frequency from an analytic signal."""
+    return instantaneous_frequency(xa_ref=xa_ref, out_ref=out_ref, fs=fs, axis=axis, diff_method=diff_method)
 
 
 @mcp.tool(name="rms")

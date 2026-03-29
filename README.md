@@ -225,6 +225,8 @@ These are high-value extensions once V1 contracts and tests are stable.
 This repository now includes a minimal Python MCP server with the following implemented mission-core services:
 
 - `fftfreq`
+- `fft`
+- `ifft`
 - `rfftfreq`
 - `time_vector`
 - `sample_to_time`
@@ -240,6 +242,8 @@ This repository now includes a minimal Python MCP server with the following impl
 - `overlap_add`
 - `spectrogram`
 - `welch_psd`
+- `csd`
+- `coherence`
 - `fir_design`
 - `fir_apply`
 - `iir_design`
@@ -247,6 +251,12 @@ This repository now includes a minimal Python MCP server with the following impl
 - `sos_apply`
 - `resample_poly`
 - `decimate`
+- `correlate`
+- `xcorr_normalized`
+- `hilbert`
+- `instantaneous_amplitude`
+- `instantaneous_phase`
+- `instantaneous_frequency`
 - `rms`
 - `peak`
 - `peak_to_peak`

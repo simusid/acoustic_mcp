@@ -21,16 +21,25 @@ from acoustic_mcp import server as acoustic_server
 from acoustic_mcp.services import (
     bin_to_freq,
     clip,
+    coherence,
+    correlate,
+    csd,
     db_amplitude,
     decimate,
+    fft,
     fftfreq,
     fir_apply,
     fir_design,
     freq_to_bin,
     frame,
     gcc_phat,
+    hilbert,
     iir_apply,
     iir_design,
+    ifft,
+    instantaneous_amplitude,
+    instantaneous_frequency,
+    instantaneous_phase,
     irfft,
     istft,
     list_files,
@@ -61,6 +70,7 @@ from acoustic_mcp.services import (
     write_text,
     write_mp3,
     write_wav,
+    xcorr_normalized,
 )
 
 
@@ -167,6 +177,25 @@ class ServiceTests(unittest.TestCase):
         x_hat = np.load(x_hat_path)
         self.assertTrue(np.allclose(x, x_hat, atol=1e-6))
 
+    def test_fft_ifft_roundtrip_complex(self) -> None:
+        rng = np.random.default_rng(11)
+        x = (rng.standard_normal(256) + 1j * rng.standard_normal(256)).astype(np.complex64)
+        x_path = self.tmp_path / "x_complex.npy"
+        np.save(x_path, x)
+
+        X_path = self.tmp_path / "X_complex.npy"
+        x_hat_path = self.tmp_path / "x_complex_hat.npy"
+
+        fft_result = fft(x_ref=to_uri(x_path), out_ref=to_uri(X_path), axis=-1, norm="backward")
+        self.assertTrue(fft_result["ok"])
+
+        ifft_result = ifft(X_ref=to_uri(X_path), out_ref=to_uri(x_hat_path), axis=-1, norm="backward")
+        self.assertTrue(ifft_result["ok"])
+
+        x_hat = np.load(x_hat_path)
+        self.assertEqual(x_hat.dtype, np.complex64)
+        self.assertTrue(np.allclose(x_hat, x, atol=1e-5))
+
     def test_window_hann_writes_array_and_meta(self) -> None:
         out = self.tmp_path / "window.npy"
         result = window_hann(n=8, out_ref=to_uri(out), periodic=False)
@@ -249,6 +278,56 @@ class ServiceTests(unittest.TestCase):
         psd = np.load(psd_path)
         self.assertEqual(psd.shape[-1], 129)
         self.assertTrue(np.all(psd >= 0))
+
+    def test_csd_and_coherence(self) -> None:
+        fs = 4096.0
+        n = 4096
+        t = np.arange(n, dtype=np.float64) / fs
+        tone_hz = 375.0
+        rng = np.random.default_rng(19)
+        x = np.sin(2.0 * np.pi * tone_hz * t)
+        y = 0.8 * x + 0.05 * rng.standard_normal(n)
+
+        x_path = self.tmp_path / "x_csd.npy"
+        y_path = self.tmp_path / "y_csd.npy"
+        np.save(x_path, x)
+        np.save(y_path, y)
+
+        csd_out = self.tmp_path / "csd.npy"
+        coh_out = self.tmp_path / "coh.npy"
+
+        csd_result = csd(
+            x_ref=to_uri(x_path),
+            y_ref=to_uri(y_path),
+            out_ref=to_uri(csd_out),
+            fs=fs,
+            nperseg=256,
+            noverlap=128,
+        )
+        coh_result = coherence(
+            x_ref=to_uri(x_path),
+            y_ref=to_uri(y_path),
+            out_ref=to_uri(coh_out),
+            fs=fs,
+            nperseg=256,
+            noverlap=128,
+        )
+
+        self.assertTrue(csd_result["ok"])
+        self.assertTrue(coh_result["ok"])
+
+        pxy = np.load(csd_out)
+        coh = np.load(coh_out)
+        freqs = np.fft.rfftfreq(256, d=1.0 / fs)
+        tone_bin = int(np.argmin(np.abs(freqs - tone_hz)))
+
+        self.assertEqual(pxy.shape[-1], 129)
+        self.assertEqual(coh.shape[-1], 129)
+        self.assertTrue(np.iscomplexobj(pxy))
+        self.assertTrue(np.all(np.isfinite(pxy)))
+        self.assertTrue(np.all(np.isfinite(coh)))
+        self.assertGreater(float(np.abs(pxy[tone_bin])), float(np.median(np.abs(pxy))))
+        self.assertGreater(float(coh[tone_bin]), 0.9)
 
     def test_stft_and_istft_roundtrip(self) -> None:
         fs = 16000.0
@@ -515,6 +594,86 @@ class ServiceTests(unittest.TestCase):
         dec_meta = json.loads(Path(str(dec_out) + ".meta.json").read_text(encoding="utf-8"))
         self.assertAlmostEqual(float(dec_meta["fs"]), 4000.0)
 
+    def test_correlate_and_xcorr_normalized(self) -> None:
+        x = np.zeros(64, dtype=np.float64)
+        y = np.zeros(64, dtype=np.float64)
+        x[15] = 1.0
+        y[19] = 1.0
+
+        x_path = self.tmp_path / "x_corr.npy"
+        y_path = self.tmp_path / "y_corr.npy"
+        np.save(x_path, x)
+        np.save(y_path, y)
+
+        corr_out = self.tmp_path / "corr.npy"
+        xcorr_out = self.tmp_path / "xcorr.npy"
+
+        corr_result = correlate(
+            x_ref=to_uri(x_path),
+            y_ref=to_uri(y_path),
+            out_ref=to_uri(corr_out),
+            mode="full",
+            method="direct",
+        )
+        xcorr_result = xcorr_normalized(
+            x_ref=to_uri(x_path),
+            y_ref=to_uri(y_path),
+            out_ref=to_uri(xcorr_out),
+            max_lag=8,
+        )
+
+        self.assertTrue(corr_result["ok"])
+        self.assertTrue(xcorr_result["ok"])
+
+        corr = np.load(corr_out)
+        xcorr = np.load(xcorr_out)
+        corr_expected = spsig.correlate(x, y, mode="full", method="direct")
+        lags = np.arange(-(y.shape[0] - 1), x.shape[0], dtype=np.int64)
+        xcorr_expected = corr_expected / np.sqrt(np.sum(x**2) * np.sum(y**2))
+        xcorr_expected = xcorr_expected[np.abs(lags) <= 8]
+
+        self.assertTrue(np.allclose(corr, corr_expected))
+        self.assertTrue(np.allclose(xcorr, xcorr_expected))
+        self.assertAlmostEqual(float(np.max(np.abs(xcorr))), 1.0, places=7)
+
+    def test_hilbert_and_instantaneous_features(self) -> None:
+        fs = 4000.0
+        n = 2048
+        t = np.arange(n, dtype=np.float64) / fs
+        tone_hz = 123.0
+        x = np.cos(2.0 * np.pi * tone_hz * t)
+
+        x_path = self.tmp_path / "x_hilbert.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        xa_out = self.tmp_path / "xa.npy"
+        amp_out = self.tmp_path / "amp.npy"
+        phase_out = self.tmp_path / "phase.npy"
+        freq_out = self.tmp_path / "freq.npy"
+
+        hilbert_result = hilbert(x_ref=to_uri(x_path), out_ref=to_uri(xa_out))
+        self.assertTrue(hilbert_result["ok"])
+
+        amp_result = instantaneous_amplitude(xa_ref=to_uri(xa_out), out_ref=to_uri(amp_out))
+        phase_result = instantaneous_phase(xa_ref=to_uri(xa_out), out_ref=to_uri(phase_out), unwrap=True)
+        freq_result = instantaneous_frequency(xa_ref=to_uri(xa_out), out_ref=to_uri(freq_out), fs=fs, diff_method="central")
+
+        self.assertTrue(amp_result["ok"])
+        self.assertTrue(phase_result["ok"])
+        self.assertTrue(freq_result["ok"])
+
+        xa = np.load(xa_out)
+        amp = np.load(amp_out)
+        phase = np.load(phase_out)
+        inst_freq = np.load(freq_out)
+
+        self.assertTrue(np.iscomplexobj(xa))
+        self.assertTrue(np.allclose(np.real(xa), x, atol=1e-10))
+        self.assertAlmostEqual(float(np.mean(amp[128:-128])), 1.0, places=2)
+        self.assertGreater(float(np.median(np.diff(phase[128:-128]))), 0.0)
+        self.assertAlmostEqual(float(np.mean(inst_freq[128:-128])), tone_hz, delta=1.0)
+
     def test_rms_peak_and_db_amplitude(self) -> None:
         x = np.array([1.0, -1.0, 2.0, -2.0], dtype=np.float32)
         x_path = self.tmp_path / "x.npy"
@@ -554,6 +713,9 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("fir_design\t", output)
         self.assertIn("iir_design\t", output)
         self.assertIn("sos_apply\t", output)
+        self.assertIn("fft\t", output)
+        self.assertIn("coherence\t", output)
+        self.assertIn("instantaneous_frequency\t", output)
         self.assertIn("write_text\t", output)
 
     def test_list_files_non_recursive(self) -> None:
