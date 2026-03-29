@@ -10,6 +10,7 @@ from mcp.server.fastmcp import FastMCP
 from .services import (
     bin_to_freq,
     bispectrum,
+    cfar_detect,
     clip,
     cepstrum,
     coherence,
@@ -18,6 +19,7 @@ from .services import (
     db_amplitude,
     decimate,
     demon_demodulate,
+    energy_detect,
     fft,
     fftfreq,
     fir_apply,
@@ -35,6 +37,7 @@ from .services import (
     irfft,
     istft,
     list_files,
+    line_detect,
     log_mel_spectrogram,
     lofar_spectrogram,
     modulation_spectrum,
@@ -53,6 +56,7 @@ from .services import (
     sample_to_time,
     scalar_to_text,
     sideband_detect,
+    snr_estimate,
     spl,
     spectral_peak_pick,
     spectrogram,
@@ -586,6 +590,86 @@ def tool_bispectrum(
         nperseg=nperseg,
         noverlap=noverlap,
         window=window,
+    )
+
+
+@mcp.tool(name="cfar_detect")
+def tool_cfar_detect(
+    x_ref: str,
+    out_ref: str,
+    axis: int = -1,
+    method: str = "ca",
+    guard_cells: int = 2,
+    reference_cells: int = 8,
+    pfa: float = 1e-6,
+) -> dict:
+    """Run cell-averaging CFAR along the selected axis."""
+    return cfar_detect(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        axis=axis,
+        method=method,
+        guard_cells=guard_cells,
+        reference_cells=reference_cells,
+        pfa=pfa,
+    )
+
+
+@mcp.tool(name="energy_detect")
+def tool_energy_detect(
+    x_ref: str,
+    out_ref: str,
+    axis: int = -1,
+    threshold: float = 0.0,
+    normalize: bool = False,
+) -> dict:
+    """Detect slices whose mean-square energy exceeds a threshold."""
+    return energy_detect(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        axis=axis,
+        threshold=threshold,
+        normalize=normalize,
+    )
+
+
+@mcp.tool(name="line_detect")
+def tool_line_detect(
+    S_ref: str,
+    out_ref: str,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    det_ref: str | None = None,
+    threshold_ref: str | None = None,
+    method: str = "hough",
+) -> dict:
+    """Summarize persistent tonal lines from a spectrogram-like input."""
+    return line_detect(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        axis_freq=axis_freq,
+        axis_time=axis_time,
+        det_ref=det_ref,
+        threshold_ref=threshold_ref,
+        method=method,
+    )
+
+
+@mcp.tool(name="snr_estimate")
+def tool_snr_estimate(
+    x_ref: str,
+    out_ref: str,
+    signal_region_ref: str | None = None,
+    noise_region_ref: str | None = None,
+    axis: int = -1,
+) -> dict:
+    """Estimate SNR from explicit masks or percentile-based regions."""
+    return snr_estimate(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        signal_region_ref=signal_region_ref,
+        noise_region_ref=noise_region_ref,
+        axis=axis,
     )
 
 

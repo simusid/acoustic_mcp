@@ -382,6 +382,59 @@ def _resolve_rate_hz_from_refs(shaft_rate_ref: str | None, rpm_ref: str | None) 
     return float(np.median(rpm_values) / 60.0), "rpm_ref"
 
 
+def _region_mask_time_last(mask_ref: str, x_shape: tuple[int, ...], axis_time: int) -> np.ndarray:
+    mask_arr, _ = load_array(mask_ref, "region_ref")
+    mask = np.asarray(mask_arr)
+    axis_n = _normalize_axis(axis_time, len(x_shape))
+
+    if mask.shape == x_shape:
+        mask_full = mask != 0
+    elif mask.ndim == 1 and mask.shape[0] == x_shape[axis_n]:
+        shape = [1] * len(x_shape)
+        shape[axis_n] = x_shape[axis_n]
+        mask_full = np.broadcast_to((mask.reshape(shape) != 0), x_shape)
+    else:
+        raise ToolError(
+            "E_SHAPE_MISMATCH",
+            "region mask must match x_ref shape or be 1D along the analysis axis",
+            {"mask_shape": list(mask.shape), "x_shape": list(x_shape), "axis": axis_time},
+        )
+
+    moved = np.moveaxis(mask_full, axis_n, -1)
+    return moved.reshape(-1, moved.shape[-1])
+
+
+def _align_spectral_aux_ref(
+    aux_ref: str,
+    *,
+    field_name: str,
+    source_shape: tuple[int, ...],
+    target_shape: tuple[int, int],
+    axis_freq: int,
+    axis_time: int,
+) -> np.ndarray:
+    aux, _ = load_array(aux_ref, field_name)
+    aux_arr = np.asarray(aux)
+
+    if aux_arr.ndim == 0:
+        return np.full(target_shape, aux_arr.item(), dtype=aux_arr.dtype)
+    if aux_arr.shape == target_shape:
+        return aux_arr
+    if aux_arr.shape == source_shape:
+        return _spectral_plane_2d(aux_arr, axis_freq=axis_freq, axis_time=axis_time)
+    if aux_arr.ndim == 1:
+        if aux_arr.shape[0] == target_shape[0]:
+            return np.broadcast_to(aux_arr[:, np.newaxis], target_shape)
+        if aux_arr.shape[0] == target_shape[1]:
+            return np.broadcast_to(aux_arr[np.newaxis, :], target_shape)
+
+    raise ToolError(
+        "E_SHAPE_MISMATCH",
+        f"{field_name} must be scalar, match S_ref, or match the frequency/time dimension",
+        {"aux_shape": list(aux_arr.shape), "source_shape": list(source_shape), "target_shape": list(target_shape)},
+    )
+
+
 def _pad_width_last(ndim: int, left: int, right: int) -> list[tuple[int, int]]:
     return [(0, 0)] * (ndim - 1) + [(left, right)]
 
@@ -2406,6 +2459,345 @@ def bispectrum(
         )
     except ValueError as exc:
         return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid bispectrum configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def cfar_detect(
+    *,
+    x_ref: str,
+    out_ref: str,
+    axis: int = -1,
+    method: str = "ca",
+    guard_cells: int = 2,
+    reference_cells: int = 8,
+    pfa: float = 1e-6,
+) -> dict[str, Any]:
+    try:
+        if str(method).strip().lower() != "ca":
+            raise ToolError("E_PARAM_RANGE", "method must be ca", {"method": method})
+        guard_i = _validate_positive_int("guard_cells", guard_cells, 0)
+        ref_i = _validate_positive_int("reference_cells", reference_cells, 1)
+        pfa_v = float(pfa)
+        if not (0.0 < pfa_v < 1.0):
+            raise ToolError("E_PARAM_RANGE", "pfa must lie in (0, 1)", {"pfa": pfa})
+
+        x, meta = load_array(x_ref, "x_ref")
+        axis_n = _normalize_axis(axis, x.ndim)
+        work = np.moveaxis(np.abs(np.asarray(x, dtype=np.complex128 if np.iscomplexobj(x) else np.float64)), axis_n, -1)
+        rows = work.reshape(-1, work.shape[-1])
+        detections = np.zeros_like(rows, dtype=np.uint8)
+
+        for row_idx, row in enumerate(rows):
+            n = row.shape[0]
+            for idx in range(n):
+                left = row[max(0, idx - guard_i - ref_i) : max(0, idx - guard_i)]
+                right = row[min(n, idx + guard_i + 1) : min(n, idx + guard_i + 1 + ref_i)]
+                refs = np.concatenate((left, right))
+                if refs.size == 0:
+                    continue
+                n_ref = refs.size
+                alpha = n_ref * ((pfa_v ** (-1.0 / n_ref)) - 1.0)
+                threshold = float(alpha * np.mean(refs))
+                if row[idx] > threshold:
+                    detections[row_idx, idx] = 1
+
+        det = detections.reshape(work.shape)
+        det = np.moveaxis(det, -1, axis_n)
+        payload = write_array_result(
+            array=det.astype(np.uint8, copy=False),
+            out_ref=out_ref,
+            tool="cfar_detect",
+            fs=meta.get("fs"),
+            axis_time=meta.get("axis_time", -1),
+            units="detection-mask",
+            channels=meta.get("channels", "mono"),
+            extra_meta={
+                "method": "ca",
+                "guard_cells": guard_i,
+                "reference_cells": ref_i,
+                "pfa": pfa_v,
+            },
+        )
+        payload["count"] = int(np.sum(det))
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def energy_detect(
+    *,
+    x_ref: str,
+    out_ref: str,
+    axis: int = -1,
+    threshold: float = 0.0,
+    normalize: bool = False,
+) -> dict[str, Any]:
+    try:
+        threshold_v = float(threshold)
+        x, meta = load_array(x_ref, "x_ref")
+        axis_n = _normalize_axis(axis, x.ndim)
+        energy = np.mean(np.abs(x) ** 2, axis=axis_n)
+        if normalize:
+            denom = max(float(np.max(energy)), np.finfo(np.float64).tiny)
+            energy = energy / denom
+
+        det = (energy >= threshold_v).astype(np.uint8)
+        axis_time = _reduced_axis_time(meta.get("axis_time", -1), axis_n, False, x.ndim)
+        payload = write_array_result(
+            array=det,
+            out_ref=out_ref,
+            tool="energy_detect",
+            fs=meta.get("fs"),
+            axis_time=axis_time,
+            units="detection-mask",
+            channels=meta.get("channels", "mono"),
+            extra_meta={"threshold": threshold_v, "normalize": bool(normalize)},
+        )
+        payload["count"] = int(np.sum(det))
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def line_detect(
+    *,
+    S_ref: str,
+    out_ref: str,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    det_ref: str | None = None,
+    threshold_ref: str | None = None,
+    method: str = "hough",
+) -> dict[str, Any]:
+    try:
+        if str(method).strip().lower() != "hough":
+            raise ToolError("E_PARAM_RANGE", "method must be hough", {"method": method})
+
+        S, meta = load_array(S_ref, "S_ref")
+        fs_val = _resolve_fs(None, meta)
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
+        score_plane = np.abs(np.asarray(S_ft, dtype=np.complex128)) if np.iscomplexobj(S_ft) else np.asarray(S_ft, dtype=np.float64)
+        freqs_hz = _one_sided_freq_grid(score_plane.shape[0], fs_val)
+        max_bin_step = max(1, int(np.ceil(score_plane.shape[0] / 96.0)))
+
+        det_plane = None
+        if det_ref is not None:
+            det_plane = _align_spectral_aux_ref(
+                det_ref,
+                field_name="det_ref",
+                source_shape=tuple(S.shape),
+                target_shape=tuple(score_plane.shape),
+                axis_freq=axis_freq,
+                axis_time=axis_time,
+            )
+            det_plane = np.asarray(det_plane) != 0
+
+        threshold_plane = None
+        if threshold_ref is not None:
+            threshold_plane = _align_spectral_aux_ref(
+                threshold_ref,
+                field_name="threshold_ref",
+                source_shape=tuple(S.shape),
+                target_shape=tuple(score_plane.shape),
+                axis_freq=axis_freq,
+                axis_time=axis_time,
+            ).astype(np.float64, copy=False)
+
+        next_track_id = 0
+        active_tracks: dict[int, list[list[float]]] = {}
+        completed: list[list[list[float]]] = []
+
+        for time_index in range(score_plane.shape[1]):
+            frame_values = np.asarray(score_plane[:, time_index], dtype=np.float64)
+            frame_max = float(np.max(frame_values))
+            peaks_idx, _ = spsig.find_peaks(frame_values)
+            boundary: list[int] = []
+            if frame_values.size == 1:
+                boundary.append(0)
+            elif frame_values.size > 1:
+                if frame_values[0] > frame_values[1]:
+                    boundary.append(0)
+                if frame_values[-1] > frame_values[-2]:
+                    boundary.append(frame_values.size - 1)
+            if boundary:
+                peaks_idx = np.unique(np.concatenate((peaks_idx, np.asarray(boundary, dtype=np.int64))))
+            if peaks_idx.size == 0 and frame_values.size:
+                peaks_idx = np.asarray([int(np.argmax(frame_values))], dtype=np.int64)
+
+            peaks: list[tuple[int, float, float, float]] = []
+            for bin_index in peaks_idx.tolist():
+                value = float(frame_values[bin_index])
+                if det_plane is not None and not bool(det_plane[bin_index, time_index]):
+                    continue
+                if threshold_plane is not None:
+                    if value < float(threshold_plane[bin_index, time_index]):
+                        continue
+                    level_rel = value - float(threshold_plane[bin_index, time_index])
+                else:
+                    if np.min(frame_values) >= 0.0 and frame_max > 0.0:
+                        level_rel = 20.0 * np.log10(max(value, np.finfo(np.float64).tiny) / max(frame_max, np.finfo(np.float64).tiny))
+                        if level_rel < -18.0:
+                            continue
+                    else:
+                        level_rel = value - frame_max
+                        if level_rel < -18.0:
+                            continue
+                peaks.append((int(bin_index), float(freqs_hz[bin_index]), value, float(level_rel)))
+
+            peaks_sorted = sorted(peaks, key=lambda item: (-item[2], item[0]))
+            candidate_pairs: list[tuple[int, float, int, int]] = []
+
+            for peak_idx, (bin_index, _freq_hz, value_linear, level_db) in enumerate(peaks_sorted):
+                for track_id, track_rows in active_tracks.items():
+                    last_bin = int(track_rows[-1][1])
+                    distance = abs(bin_index - last_bin)
+                    if distance <= max_bin_step:
+                        candidate_pairs.append((distance, -value_linear, track_id, peak_idx))
+
+            assigned_tracks: set[int] = set()
+            assigned_peaks: set[int] = set()
+            assignments: dict[int, tuple[int, float, float, float]] = {}
+            for _distance, _neg_value, track_id, peak_idx in sorted(candidate_pairs):
+                if track_id in assigned_tracks or peak_idx in assigned_peaks:
+                    continue
+                assignments[track_id] = peaks_sorted[peak_idx]
+                assigned_tracks.add(track_id)
+                assigned_peaks.add(peak_idx)
+
+            next_active: dict[int, list[list[float]]] = {}
+            for track_id, track_rows in active_tracks.items():
+                if track_id not in assignments:
+                    completed.append(track_rows)
+                    continue
+                bin_index, freq_hz, value_linear, level_db = assignments[track_id]
+                next_active[track_id] = track_rows + [[float(time_index), float(bin_index), freq_hz, value_linear, level_db]]
+
+            for peak_idx, (bin_index, freq_hz, value_linear, level_db) in enumerate(peaks_sorted):
+                if peak_idx in assigned_peaks:
+                    continue
+                next_active[next_track_id] = [[float(time_index), float(bin_index), freq_hz, value_linear, level_db]]
+                next_track_id += 1
+
+            active_tracks = next_active
+
+        completed.extend(active_tracks.values())
+
+        rows: list[list[float]] = []
+        line_id = 0
+        for track_rows in completed:
+            if len(track_rows) < 2:
+                continue
+            start = track_rows[0]
+            end = track_rows[-1]
+            duration = int(end[0] - start[0] + 1)
+            slope = 0.0 if duration <= 1 else (end[2] - start[2]) / (duration - 1)
+            mean_level = float(np.mean([row[4] for row in track_rows]))
+            mean_value = float(np.mean([row[3] for row in track_rows]))
+            score = float(duration * mean_value)
+            rows.append(
+                [
+                    float(line_id),
+                    start[0],
+                    end[0],
+                    float(duration),
+                    start[2],
+                    end[2],
+                    slope,
+                    mean_level,
+                    score,
+                ]
+            )
+            line_id += 1
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 9), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="line_detect",
+            fs=fs_val,
+            axis_time=None,
+            units="line-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "line_id",
+                    "time_start_index",
+                    "time_end_index",
+                    "duration_frames",
+                    "freq_start_hz",
+                    "freq_end_hz",
+                    "slope_hz_per_frame",
+                    "mean_level_db_rel_frame",
+                    "score",
+                ],
+                "method": "hough",
+                "link_threshold_bins": max_bin_step,
+                "det_ref": det_ref,
+                "threshold_ref": threshold_ref,
+                "source_units": meta.get("units", "normalized"),
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def snr_estimate(
+    *,
+    x_ref: str,
+    out_ref: str,
+    signal_region_ref: str | None = None,
+    noise_region_ref: str | None = None,
+    axis: int = -1,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        axis_n = _normalize_axis(axis, x.ndim)
+        power = np.abs(np.asarray(x, dtype=np.complex128 if np.iscomplexobj(x) else np.float64)) ** 2.0
+        power_last = np.moveaxis(power, axis_n, -1)
+        rows = power_last.reshape(-1, power_last.shape[-1])
+
+        if signal_region_ref is not None:
+            signal_mask = _region_mask_time_last(signal_region_ref, tuple(x.shape), axis_n)
+        else:
+            thresholds = np.percentile(rows, 90.0, axis=-1, keepdims=True)
+            signal_mask = rows >= thresholds
+
+        if noise_region_ref is not None:
+            noise_mask = _region_mask_time_last(noise_region_ref, tuple(x.shape), axis_n)
+        else:
+            thresholds = np.percentile(rows, 50.0, axis=-1, keepdims=True)
+            noise_mask = rows <= thresholds
+
+        signal_power = np.zeros(rows.shape[0], dtype=np.float64)
+        noise_power = np.zeros(rows.shape[0], dtype=np.float64)
+        for idx in range(rows.shape[0]):
+            sig_vals = rows[idx][signal_mask[idx]]
+            noi_vals = rows[idx][noise_mask[idx]]
+            signal_power[idx] = float(np.mean(sig_vals)) if sig_vals.size else 0.0
+            noise_power[idx] = float(np.mean(noi_vals)) if noi_vals.size else np.finfo(np.float64).tiny
+
+        snr_db = 10.0 * np.log10(np.maximum(signal_power, np.finfo(np.float64).tiny) / np.maximum(noise_power, np.finfo(np.float64).tiny))
+        out_shape = power_last.shape[:-1]
+        snr_arr = snr_db.reshape(out_shape)
+        axis_time = _reduced_axis_time(meta.get("axis_time", -1), axis_n, False, x.ndim)
+        payload = write_array_result(
+            array=snr_arr.astype(np.float64, copy=False),
+            out_ref=out_ref,
+            tool="snr_estimate",
+            fs=meta.get("fs"),
+            axis_time=axis_time,
+            units="dB",
+            channels=meta.get("channels", "mono"),
+            extra_meta={
+                "signal_region_ref": signal_region_ref,
+                "noise_region_ref": noise_region_ref,
+                "estimation_mode": "masked" if (signal_region_ref or noise_region_ref) else "percentile",
+            },
+        )
+        return payload
     except Exception as exc:
         return safe_error_payload(exc)
 

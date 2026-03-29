@@ -171,7 +171,7 @@ These are not yet implemented, but they are high-priority placeholders for a mor
 ### 11) Detection and Decision Support
 - `cfar_detect(x_ref, out_ref, axis=-1, method="ca", guard_cells=2, reference_cells=8, pfa=1e-6)`
 - `energy_detect(x_ref, out_ref, axis=-1, threshold, normalize=False)`
-- `line_detect(S_ref, out_ref, axis_freq=-2, axis_time=-1, method="hough")`
+- `line_detect(S_ref, out_ref, axis_freq=-2, axis_time=-1, det_ref=None, threshold_ref=None, method="hough")`
 - `snr_estimate(x_ref, out_ref, signal_region_ref=None, noise_region_ref=None, axis=-1)`
 - `false_alarm_rate(det_ref, out_ref, truth_ref=None, axis=-1)`
 
@@ -266,6 +266,10 @@ This repository now includes a minimal Python MCP server with the following impl
 - `inharmonic_series_fit`
 - `intermodulation_detect`
 - `bispectrum`
+- `cfar_detect`
+- `energy_detect`
+- `line_detect`
+- `snr_estimate`
 - `fir_design`
 - `fir_apply`
 - `iir_design`

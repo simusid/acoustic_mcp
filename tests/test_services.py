@@ -21,6 +21,7 @@ from acoustic_mcp import server as acoustic_server
 from acoustic_mcp.services import (
     bin_to_freq,
     bispectrum,
+    cfar_detect,
     clip,
     demon_demodulate,
     cepstrum,
@@ -29,6 +30,7 @@ from acoustic_mcp.services import (
     csd,
     db_amplitude,
     decimate,
+    energy_detect,
     fft,
     fftfreq,
     fir_apply,
@@ -46,6 +48,7 @@ from acoustic_mcp.services import (
     irfft,
     istft,
     list_files,
+    line_detect,
     lofar_spectrogram,
     log_mel_spectrogram,
     modulation_spectrum,
@@ -64,6 +67,7 @@ from acoustic_mcp.services import (
     sample_to_time,
     scalar_to_text,
     sideband_detect,
+    snr_estimate,
     spl,
     spectral_peak_pick,
     spectrogram,
@@ -651,6 +655,156 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(B.shape, (129, 129))
         self.assertGreater(float(np.abs(B[target_bin, target_bin])), float(np.median(np.abs(B))) * 5.0)
 
+    def test_cfar_detect_flags_spike(self) -> None:
+        x = np.ones(64, dtype=np.float64)
+        x[32] = 20.0
+        x_path = self.tmp_path / "x_cfar.npy"
+        det_path = self.tmp_path / "cfar.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=1.0)
+
+        result = cfar_detect(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(det_path),
+            axis=-1,
+            method="ca",
+            guard_cells=1,
+            reference_cells=4,
+            pfa=1e-3,
+        )
+        self.assertTrue(result["ok"])
+        det = np.load(det_path)
+        self.assertEqual(int(det[32]), 1)
+        self.assertGreaterEqual(result["count"], 1)
+
+    def test_energy_detect_reduces_along_axis(self) -> None:
+        x = np.stack(
+            [
+                np.full(32, 0.1, dtype=np.float64),
+                np.full(32, 2.0, dtype=np.float64),
+            ],
+            axis=0,
+        )
+        x_path = self.tmp_path / "x_energy.npy"
+        det_path = self.tmp_path / "energy.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=1.0, axis_time=-1)
+
+        result = energy_detect(x_ref=to_uri(x_path), out_ref=to_uri(det_path), axis=-1, threshold=1.0, normalize=False)
+        self.assertTrue(result["ok"])
+        det = np.load(det_path)
+        self.assertEqual(det.shape, (2,))
+        self.assertEqual(det.tolist(), [0, 1])
+
+    def test_line_detect_summarizes_persistent_line(self) -> None:
+        fs = 8000.0
+        S = np.full((17, 4), 0.01, dtype=np.float64)
+        for time_index, bin_index in enumerate([5, 6, 7, 6]):
+            S[bin_index, time_index] = 9.0
+        S[14, 0] = 4.0
+
+        S_path = self.tmp_path / "S_line.npy"
+        lines_path = self.tmp_path / "lines.npy"
+        np.save(S_path, S)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power")
+
+        result = line_detect(S_ref=to_uri(S_path), out_ref=to_uri(lines_path), method="hough")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 1)
+
+        lines = np.load(lines_path)
+        self.assertEqual(lines.shape, (1, 9))
+        self.assertEqual(lines[0, 1:4].tolist(), [0.0, 3.0, 4.0])
+        self.assertAlmostEqual(float(lines[0, 4]), 1250.0)
+        self.assertAlmostEqual(float(lines[0, 5]), 1500.0)
+
+    def test_line_detect_accepts_detection_mask(self) -> None:
+        fs = 8000.0
+        S = np.full((17, 4), 0.01, dtype=np.float64)
+        det = np.zeros((17, 4), dtype=np.uint8)
+        for time_index, bin_index in enumerate([5, 6, 7, 6]):
+            S[bin_index, time_index] = 9.0
+            det[bin_index, time_index] = 1
+        for time_index in range(4):
+            S[12, time_index] = 12.0
+
+        S_path = self.tmp_path / "S_line_mask.npy"
+        det_path = self.tmp_path / "det_line_mask.npy"
+        lines_path = self.tmp_path / "lines_mask.npy"
+        np.save(S_path, S)
+        np.save(det_path, det)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power")
+
+        result = line_detect(
+            S_ref=to_uri(S_path),
+            out_ref=to_uri(lines_path),
+            det_ref=to_uri(det_path),
+            method="hough",
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 1)
+
+        lines = np.load(lines_path)
+        self.assertAlmostEqual(float(lines[0, 4]), 1250.0)
+        self.assertAlmostEqual(float(lines[0, 5]), 1500.0)
+
+    def test_line_detect_accepts_threshold_ref(self) -> None:
+        fs = 8000.0
+        S = np.full((17, 4), 0.01, dtype=np.float64)
+        thresholds = np.full((17, 4), 10.0, dtype=np.float64)
+        for time_index, bin_index in enumerate([5, 6, 7, 6]):
+            S[bin_index, time_index] = 11.0
+        for time_index in range(4):
+            S[12, time_index] = 9.0
+
+        S_path = self.tmp_path / "S_line_threshold.npy"
+        threshold_path = self.tmp_path / "threshold_line.npy"
+        lines_path = self.tmp_path / "lines_threshold.npy"
+        np.save(S_path, S)
+        np.save(threshold_path, thresholds)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power")
+
+        result = line_detect(
+            S_ref=to_uri(S_path),
+            out_ref=to_uri(lines_path),
+            threshold_ref=to_uri(threshold_path),
+            method="hough",
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 1)
+
+        lines = np.load(lines_path)
+        self.assertAlmostEqual(float(lines[0, 4]), 1250.0)
+        self.assertAlmostEqual(float(lines[0, 5]), 1500.0)
+
+    def test_snr_estimate_with_region_masks(self) -> None:
+        x = np.ones(64, dtype=np.float64)
+        x[24:40] = 4.0
+        signal_mask = np.zeros(64, dtype=np.uint8)
+        noise_mask = np.zeros(64, dtype=np.uint8)
+        signal_mask[24:40] = 1
+        noise_mask[:16] = 1
+
+        x_path = self.tmp_path / "x_snr.npy"
+        signal_path = self.tmp_path / "signal_mask.npy"
+        noise_path = self.tmp_path / "noise_mask.npy"
+        snr_path = self.tmp_path / "snr.npy"
+        np.save(x_path, x)
+        np.save(signal_path, signal_mask)
+        np.save(noise_path, noise_mask)
+        write_meta(x_path, fs=1.0)
+
+        result = snr_estimate(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(snr_path),
+            signal_region_ref=to_uri(signal_path),
+            noise_region_ref=to_uri(noise_path),
+            axis=-1,
+        )
+        self.assertTrue(result["ok"])
+        snr = float(np.load(snr_path))
+        self.assertAlmostEqual(snr, 10.0 * np.log10(16.0), places=5)
+
     def test_stft_and_istft_roundtrip(self) -> None:
         fs = 16000.0
         x = np.random.default_rng(7).standard_normal(4096).astype(np.float64)
@@ -1051,6 +1205,10 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("tonal_track\t", output)
         self.assertIn("order_track\t", output)
         self.assertIn("bispectrum\t", output)
+        self.assertIn("cfar_detect\t", output)
+        self.assertIn("energy_detect\t", output)
+        self.assertIn("line_detect\t", output)
+        self.assertIn("snr_estimate\t", output)
         self.assertIn("write_text\t", output)
 
     def test_list_files_non_recursive(self) -> None:
