@@ -20,7 +20,9 @@ if str(SRC) not in sys.path:
 from acoustic_mcp import server as acoustic_server
 from acoustic_mcp.services import (
     bin_to_freq,
+    bispectrum,
     clip,
+    demon_demodulate,
     cepstrum,
     coherence,
     correlate,
@@ -44,8 +46,10 @@ from acoustic_mcp.services import (
     irfft,
     istft,
     list_files,
+    lofar_spectrogram,
     log_mel_spectrogram,
     modulation_spectrum,
+    order_track,
     overlap_add,
     partial_track,
     peak,
@@ -67,6 +71,7 @@ from acoustic_mcp.services import (
     stft,
     time_to_sample,
     time_vector,
+    tonal_track,
     wav_sample_rate,
     welch_psd,
     harmonic_grouping,
@@ -471,6 +476,61 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(mod_spec.shape[-1], 257)
         self.assertGreater(float(mod_spec[mod_bin]), float(np.median(mod_spec[1:])))
 
+    def test_lofar_spectrogram_highlights_tonal_line(self) -> None:
+        fs = 4000.0
+        t = np.arange(0, 4096, dtype=np.float64) / fs
+        tone_hz = 312.5
+        x = np.sin(2.0 * np.pi * tone_hz * t)
+
+        x_path = self.tmp_path / "x_lofar.npy"
+        lofar_path = self.tmp_path / "lofar.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        result = lofar_spectrogram(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(lofar_path),
+            fs=fs,
+            frame_len=256,
+            hop_len=128,
+            n_fft=256,
+            averaging=3,
+        )
+        self.assertTrue(result["ok"])
+
+        lofar = np.load(lofar_path)
+        tone_bin = int(np.argmin(np.abs(np.fft.rfftfreq(256, d=1.0 / fs) - tone_hz)))
+        self.assertEqual(lofar.shape[-2], 129)
+        self.assertGreater(float(np.mean(lofar[tone_bin, :])), float(np.median(lofar)) + 10.0)
+
+    def test_demon_demodulate_recovers_envelope(self) -> None:
+        fs = 4000.0
+        t = np.arange(0, 4096, dtype=np.float64) / fs
+        mod_hz = 7.0
+        carrier_hz = 500.0
+        expected = 1.0 + 0.4 * np.sin(2.0 * np.pi * mod_hz * t)
+        x = expected * np.cos(2.0 * np.pi * carrier_hz * t)
+
+        x_path = self.tmp_path / "x_demon.npy"
+        band_path = self.tmp_path / "band.npy"
+        demon_path = self.tmp_path / "demon.npy"
+        np.save(x_path, x)
+        np.save(band_path, np.array([450.0, 550.0], dtype=np.float64))
+        write_meta(x_path, fs=fs)
+
+        result = demon_demodulate(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(demon_path),
+            fs=fs,
+            band_ref=to_uri(band_path),
+            envelope_method="hilbert",
+        )
+        self.assertTrue(result["ok"])
+
+        envelope = np.load(demon_path)
+        corr = np.corrcoef(envelope[256:-256], expected[256:-256])[0, 1]
+        self.assertGreater(float(corr), 0.95)
+
     def test_harmonic_grouping_finds_single_family(self) -> None:
         fs = 8000.0
         n_fft = 160
@@ -494,6 +554,25 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(groups.shape, (4, 8))
         self.assertTrue(np.allclose(groups[:, 2], 200.0))
         self.assertEqual(groups[:, 3].tolist(), [1.0, 2.0, 3.0, 4.0])
+
+    def test_tonal_track_links_single_tonal_path(self) -> None:
+        fs = 8000.0
+        S = np.full((17, 4), 0.01, dtype=np.float64)
+        for time_index, bin_index in enumerate([5, 6, 7, 6]):
+            S[bin_index, time_index] = 9.0
+
+        S_path = self.tmp_path / "S_tonal.npy"
+        tonal_path = self.tmp_path / "tonal_tracks.npy"
+        np.save(S_path, S)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power")
+
+        result = tonal_track(S_ref=to_uri(S_path), out_ref=to_uri(tonal_path), fs=fs)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["track_count"], 1)
+
+        tracks = np.load(tonal_path)
+        self.assertEqual(tracks.shape, (4, 5))
+        self.assertEqual(tracks[:, 2].tolist(), [5.0, 6.0, 7.0, 6.0])
 
     def test_inharmonic_series_fit_affine(self) -> None:
         freqs = np.array([105.0, 205.0, 305.0, 405.0], dtype=np.float64)
@@ -526,6 +605,51 @@ class ServiceTests(unittest.TestCase):
         observed = intermod[:, 7]
         self.assertTrue(np.any(np.isclose(predicted, 250.0) & np.isclose(observed, 250.0)))
         self.assertTrue(np.any(np.isclose(predicted, 50.0) & np.isclose(observed, 50.0)))
+
+    def test_order_track_places_peak_at_expected_order(self) -> None:
+        fs = 4096.0
+        t = np.arange(0, 4096, dtype=np.float64) / fs
+        shaft_rate_hz = 32.0
+        x = 0.4 * np.cos(2.0 * np.pi * shaft_rate_hz * t) + 1.0 * np.cos(2.0 * np.pi * 2.0 * shaft_rate_hz * t)
+
+        x_path = self.tmp_path / "x_order.npy"
+        shaft_path = self.tmp_path / "shaft.npy"
+        order_path = self.tmp_path / "order.npy"
+        np.save(x_path, x)
+        np.save(shaft_path, np.array(shaft_rate_hz, dtype=np.float64))
+        write_meta(x_path, fs=fs)
+
+        result = order_track(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(order_path),
+            fs=fs,
+            shaft_rate_ref=to_uri(shaft_path),
+        )
+        self.assertTrue(result["ok"])
+
+        order_table = np.load(order_path)
+        peak_idx = int(np.argmax(order_table[:, 2]))
+        self.assertAlmostEqual(float(order_table[peak_idx, 1]), 2.0, places=6)
+
+    def test_bispectrum_detects_quadratic_coupling(self) -> None:
+        fs = 2048.0
+        t = np.arange(0, 4096, dtype=np.float64) / fs
+        f_hz = 128.0
+        s = np.cos(2.0 * np.pi * f_hz * t)
+        x = s + (0.6 * (s**2))
+
+        x_path = self.tmp_path / "x_bispec.npy"
+        bispec_path = self.tmp_path / "bispec.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        result = bispectrum(x_ref=to_uri(x_path), out_ref=to_uri(bispec_path), fs=fs, nperseg=256, noverlap=128)
+        self.assertTrue(result["ok"])
+
+        B = np.load(bispec_path)
+        target_bin = int(round(f_hz / (fs / 256.0)))
+        self.assertEqual(B.shape, (129, 129))
+        self.assertGreater(float(np.abs(B[target_bin, target_bin])), float(np.median(np.abs(B))) * 5.0)
 
     def test_stft_and_istft_roundtrip(self) -> None:
         fs = 16000.0
@@ -922,6 +1046,11 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("harmonic_grouping\t", output)
         self.assertIn("inharmonic_series_fit\t", output)
         self.assertIn("intermodulation_detect\t", output)
+        self.assertIn("lofar_spectrogram\t", output)
+        self.assertIn("demon_demodulate\t", output)
+        self.assertIn("tonal_track\t", output)
+        self.assertIn("order_track\t", output)
+        self.assertIn("bispectrum\t", output)
         self.assertIn("write_text\t", output)
 
     def test_list_files_non_recursive(self) -> None:

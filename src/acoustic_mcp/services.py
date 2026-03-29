@@ -354,6 +354,34 @@ def _resolve_band_hz_from_ref(band_ref: str, fs: float) -> tuple[float, float]:
     return low_hz, high_hz
 
 
+def _moving_average_last(x: np.ndarray, width: int) -> np.ndarray:
+    width_i = _validate_positive_int("averaging", width, 1)
+    if width_i <= 1 or x.shape[-1] == 0:
+        return np.asarray(x)
+    kernel = np.ones(width_i, dtype=np.float64) / float(width_i)
+    return np.apply_along_axis(lambda row: np.convolve(row, kernel, mode="same"), axis=-1, arr=np.asarray(x, dtype=np.float64))
+
+
+def _resolve_rate_hz_from_refs(shaft_rate_ref: str | None, rpm_ref: str | None) -> tuple[float, str]:
+    if shaft_rate_ref is None and rpm_ref is None:
+        raise ToolError("E_PARAM_MISSING", "Provide shaft_rate_ref or rpm_ref", {})
+
+    if shaft_rate_ref is not None:
+        shaft_arr, _ = load_array(shaft_rate_ref, "shaft_rate_ref")
+        shaft_values = np.asarray(shaft_arr, dtype=np.float64).reshape(-1)
+        shaft_values = shaft_values[np.isfinite(shaft_values)]
+        if shaft_values.size == 0 or np.any(shaft_values <= 0.0):
+            raise ToolError("E_PARAM_RANGE", "shaft_rate_ref must contain positive finite Hz values", {})
+        return float(np.median(shaft_values)), "shaft_rate_ref"
+
+    rpm_arr, _ = load_array(rpm_ref or "", "rpm_ref")
+    rpm_values = np.asarray(rpm_arr, dtype=np.float64).reshape(-1)
+    rpm_values = rpm_values[np.isfinite(rpm_values)]
+    if rpm_values.size == 0 or np.any(rpm_values <= 0.0):
+        raise ToolError("E_PARAM_RANGE", "rpm_ref must contain positive finite RPM values", {})
+    return float(np.median(rpm_values) / 60.0), "rpm_ref"
+
+
 def _pad_width_last(ndim: int, left: int, right: int) -> list[tuple[int, int]]:
     return [(0, 0)] * (ndim - 1) + [(left, right)]
 
@@ -1267,6 +1295,53 @@ def spectrogram(
         return safe_error_payload(exc)
 
 
+def lofar_spectrogram(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    frame_len: int,
+    hop_len: int,
+    n_fft: int | None = None,
+    averaging: int | None = None,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(x, axis_time, -1)
+        fs_val = _resolve_fs(fs, {})
+
+        X, _, _ = _stft_core(
+            x_time_last,
+            fs=fs_val,
+            frame_len=frame_len,
+            hop_len=hop_len,
+            n_fft=n_fft,
+            window="hann",
+            center=True,
+            pad_mode="reflect",
+        )
+        power = np.abs(X).astype(np.float64, copy=False) ** 2.0
+        averaging_i = None if averaging is None else _validate_positive_int("averaging", averaging, 1)
+        if averaging_i is not None and averaging_i > 1:
+            power = _moving_average_last(power, averaging_i)
+
+        lofar = 10.0 * np.log10(np.maximum(power, np.finfo(np.float64).tiny))
+        return write_array_result(
+            array=np.asarray(lofar, dtype=np.float64),
+            out_ref=out_ref,
+            tool="lofar_spectrogram",
+            fs=fs_val,
+            axis_time=-1,
+            units="dB power",
+            channels=meta.get("channels", "mono"),
+            extra_meta={"averaging": averaging_i, "frame_len": int(frame_len), "hop_len": int(hop_len), "n_fft": int(frame_len if n_fft is None else n_fft)},
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def welch_psd(
     *,
     x_ref: str,
@@ -1551,6 +1626,90 @@ def partial_track(
         return safe_error_payload(exc)
 
 
+def tonal_track(
+    *,
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    method: str = "peak_link",
+) -> dict[str, Any]:
+    try:
+        if method != "peak_link":
+            raise ToolError("E_PARAM_RANGE", "method must be peak_link", {"method": method})
+
+        S, meta = load_array(S_ref, "S_ref")
+        fs_val = _resolve_fs(fs, {})
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
+        mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
+        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        max_bin_step = max(1, int(np.ceil(mag.shape[0] / 96.0)))
+
+        next_track_id = 0
+        active_tracks: dict[int, int] = {}
+        rows: list[list[float]] = []
+        for time_index in range(mag.shape[1]):
+            frame_rows = _frame_peak_rows(mag[:, time_index], freqs_hz, threshold_db=-18.0, max_peaks=24)
+            peaks_sorted = sorted(frame_rows, key=lambda item: (-item[2], item[0]))
+
+            candidate_pairs: list[tuple[int, float, int, int]] = []
+            for peak_idx, (bin_index, _freq_hz, value_linear, _level_db) in enumerate(peaks_sorted):
+                for track_id, last_bin in active_tracks.items():
+                    distance = abs(bin_index - last_bin)
+                    if distance <= max_bin_step:
+                        candidate_pairs.append((distance, -value_linear, track_id, peak_idx))
+
+            assigned_tracks: set[int] = set()
+            assigned_peaks: set[int] = set()
+            assignments: dict[int, tuple[int, float, float]] = {}
+            for _distance, _neg_value, track_id, peak_idx in sorted(candidate_pairs):
+                if track_id in assigned_tracks or peak_idx in assigned_peaks:
+                    continue
+                bin_index, freq_hz, value_linear, _level_db = peaks_sorted[peak_idx]
+                assignments[track_id] = (bin_index, freq_hz, value_linear)
+                assigned_tracks.add(track_id)
+                assigned_peaks.add(peak_idx)
+
+            next_active_tracks: dict[int, int] = {}
+            for track_id in sorted(assignments):
+                bin_index, freq_hz, value_linear = assignments[track_id]
+                rows.append([float(track_id), float(time_index), float(bin_index), freq_hz, value_linear])
+                next_active_tracks[track_id] = bin_index
+
+            for peak_idx, (bin_index, freq_hz, value_linear, _level_db) in enumerate(peaks_sorted):
+                if peak_idx in assigned_peaks:
+                    continue
+                track_id = next_track_id
+                next_track_id += 1
+                rows.append([float(track_id), float(time_index), float(bin_index), freq_hz, value_linear])
+                next_active_tracks[track_id] = bin_index
+
+            active_tracks = next_active_tracks
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 5), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="tonal_track",
+            fs=fs_val,
+            axis_time=None,
+            units="tonal-track-table",
+            channels=[],
+            extra_meta={
+                "columns": ["track_id", "time_index", "bin_index", "freq_hz", "value_linear"],
+                "source_units": meta.get("units", "normalized"),
+                "method": method,
+                "link_threshold_bins": max_bin_step,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        payload["track_count"] = int(next_track_id)
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def sideband_detect(
     *,
     S_ref: str,
@@ -1796,6 +1955,53 @@ def modulation_spectrum(
         )
     except ValueError as exc:
         return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid modulation_spectrum configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def demon_demodulate(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_ref: str | None = None,
+    envelope_method: str = "hilbert",
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "demon_demodulate input must be real-valued", {"dtype": str(x.dtype)})
+
+        fs_val = _resolve_fs(fs, {})
+        method = str(envelope_method).strip().lower()
+        if method != "hilbert":
+            raise ToolError("E_PARAM_RANGE", "envelope_method must be hilbert", {"envelope_method": envelope_method})
+
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time, -1)
+
+        band_hz: list[float] | None = None
+        if band_ref is not None:
+            low_hz, high_hz = _resolve_band_hz_from_ref(band_ref, fs_val)
+            sos = spsig.butter(4, [low_hz, high_hz], btype="bandpass", fs=fs_val, output="sos")
+            x_time_last = spsig.sosfiltfilt(sos, x_time_last, axis=-1)
+            band_hz = [low_hz, high_hz]
+
+        envelope = np.abs(spsig.hilbert(x_time_last, axis=-1)).astype(np.float64, copy=False)
+        out = np.moveaxis(envelope, -1, axis_time)
+        return write_array_result(
+            array=np.asarray(out, dtype=np.float64),
+            out_ref=out_ref,
+            tool="demon_demodulate",
+            fs=fs_val,
+            axis_time=axis_time,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+            extra_meta={"band_hz": band_hz, "envelope_method": method},
+        )
+    except ValueError as exc:
+        return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid demon_demodulate configuration", {"message": str(exc)}))
     except Exception as exc:
         return safe_error_payload(exc)
 
@@ -2073,6 +2279,133 @@ def intermodulation_detect(
         )
         payload["count"] = int(table.shape[0])
         return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def order_track(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    shaft_rate_ref: str | None = None,
+    rpm_ref: str | None = None,
+    frame_len: int | None = None,
+    hop_len: int | None = None,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "order_track input must be real-valued", {"dtype": str(x.dtype)})
+
+        fs_val = _resolve_fs(fs, {})
+        shaft_rate_hz, rate_source = _resolve_rate_hz_from_refs(shaft_rate_ref, rpm_ref)
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time, -1)
+        x_rows = x_time_last.reshape(-1, x_time_last.shape[-1])
+
+        if frame_len is None:
+            spectra = np.abs(np.fft.rfft(x_rows, axis=-1)) ** 2.0
+            order_power = np.mean(spectra, axis=0)
+            freqs_hz = np.fft.rfftfreq(x_rows.shape[-1], d=1.0 / fs_val)
+            frame_len_i = None
+            hop_len_i = None
+        else:
+            frame_len_i = _validate_positive_int("frame_len", frame_len, 1)
+            hop_len_i = frame_len_i // 2 if hop_len is None else _validate_positive_int("hop_len", hop_len, 1)
+            if hop_len_i > frame_len_i:
+                raise ToolError("E_PARAM_RANGE", "hop_len must be <= frame_len", {"hop_len": hop_len_i, "frame_len": frame_len_i})
+
+            stft_rows = []
+            for row in x_rows:
+                X_row, freqs_hz, _ = _stft_core(row, fs=fs_val, frame_len=frame_len_i, hop_len=hop_len_i, n_fft=frame_len_i, window="hann", center=True, pad_mode="reflect")
+                stft_rows.append(np.abs(X_row) ** 2.0)
+            order_power = np.mean(np.stack(stft_rows, axis=0), axis=(0, 2))
+
+        orders = freqs_hz.astype(np.float64) / shaft_rate_hz
+        table = np.column_stack((freqs_hz.astype(np.float64), orders.astype(np.float64), np.asarray(order_power, dtype=np.float64)))
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="order_track",
+            fs=fs_val,
+            axis_time=None,
+            units="order-spectrum-table",
+            channels=[],
+            extra_meta={
+                "columns": ["freq_hz", "order", "value_linear"],
+                "shaft_rate_hz": shaft_rate_hz,
+                "rate_source": rate_source,
+                "frame_len": frame_len_i,
+                "hop_len": hop_len_i,
+                "source_units": meta.get("units", "normalized"),
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def bispectrum(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    nperseg: int,
+    noverlap: int | None = None,
+    window: str = "hann",
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "bispectrum input must be real-valued", {"dtype": str(x.dtype)})
+
+        fs_val = _resolve_fs(fs, {})
+        nperseg_i = _validate_positive_int("nperseg", nperseg, 2)
+        noverlap_i = (nperseg_i // 2) if noverlap is None else _validate_positive_int("noverlap", noverlap, 0)
+        if noverlap_i >= nperseg_i:
+            raise ToolError("E_PARAM_RANGE", "noverlap must be < nperseg", {"noverlap": noverlap_i, "nperseg": nperseg_i})
+
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time, -1)
+        x_rows = x_time_last.reshape(-1, x_time_last.shape[-1])
+
+        hop = nperseg_i - noverlap_i
+        window_vec = _window_vector(window, nperseg_i)
+        spectra_rows: list[np.ndarray] = []
+        for row in x_rows:
+            if row.shape[-1] < nperseg_i:
+                row = np.pad(row, (0, nperseg_i - row.shape[-1]), mode="constant")
+            segments = np.lib.stride_tricks.sliding_window_view(row, nperseg_i)[::hop]
+            if segments.shape[0] == 0:
+                segments = row[np.newaxis, :nperseg_i]
+            windowed = segments * window_vec[np.newaxis, :]
+            spectra_rows.append(np.fft.rfft(windowed, axis=-1))
+
+        spectra = np.concatenate(spectra_rows, axis=0)
+        n_bins = spectra.shape[-1]
+        B = np.zeros((n_bins, n_bins), dtype=np.complex128)
+        for k1 in range(n_bins):
+            max_k2 = n_bins - k1
+            for k2 in range(max_k2):
+                triple = spectra[:, k1] * spectra[:, k2] * np.conj(spectra[:, k1 + k2])
+                B[k1, k2] = np.mean(triple)
+
+        return write_array_result(
+            array=B.astype(np.complex128, copy=False),
+            out_ref=out_ref,
+            tool="bispectrum",
+            fs=fs_val,
+            axis_time=None,
+            units="third-order-spectrum",
+            channels=[],
+            extra_meta={"nperseg": nperseg_i, "noverlap": noverlap_i, "window": window},
+        )
+    except ValueError as exc:
+        return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid bispectrum configuration", {"message": str(exc)}))
     except Exception as exc:
         return safe_error_payload(exc)
 

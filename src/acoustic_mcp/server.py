@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 
 from .services import (
     bin_to_freq,
+    bispectrum,
     clip,
     cepstrum,
     coherence,
@@ -16,6 +17,7 @@ from .services import (
     csd,
     db_amplitude,
     decimate,
+    demon_demodulate,
     fft,
     fftfreq,
     fir_apply,
@@ -34,7 +36,9 @@ from .services import (
     istft,
     list_files,
     log_mel_spectrogram,
+    lofar_spectrogram,
     modulation_spectrum,
+    order_track,
     overlap_add,
     partial_track,
     peak,
@@ -56,6 +60,7 @@ from .services import (
     stft,
     time_to_sample,
     time_vector,
+    tonal_track,
     wav_sample_rate,
     welch_psd,
     window_blackman,
@@ -278,6 +283,28 @@ def tool_spectrogram(
     )
 
 
+@mcp.tool(name="lofar_spectrogram")
+def tool_lofar_spectrogram(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    frame_len: int,
+    hop_len: int,
+    n_fft: int | None = None,
+    averaging: int | None = None,
+) -> dict:
+    """Compute a LOFAR-style log-power spectrogram."""
+    return lofar_spectrogram(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        frame_len=frame_len,
+        hop_len=hop_len,
+        n_fft=n_fft,
+        averaging=averaging,
+    )
+
+
 @mcp.tool(name="welch_psd")
 def tool_welch_psd(
     x_ref: str,
@@ -430,6 +457,24 @@ def tool_modulation_spectrum(
     )
 
 
+@mcp.tool(name="demon_demodulate")
+def tool_demon_demodulate(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_ref: str | None = None,
+    envelope_method: str = "hilbert",
+) -> dict:
+    """Band-limit and extract an amplitude envelope for DEMON analysis."""
+    return demon_demodulate(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        band_ref=band_ref,
+        envelope_method=envelope_method,
+    )
+
+
 @mcp.tool(name="harmonic_grouping")
 def tool_harmonic_grouping(
     S_ref: str,
@@ -479,6 +524,68 @@ def tool_intermodulation_detect(
         out_ref=out_ref,
         max_order=max_order,
         tolerance_hz=tolerance_hz,
+    )
+
+
+@mcp.tool(name="tonal_track")
+def tool_tonal_track(
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    method: str = "peak_link",
+) -> dict:
+    """Track narrowband tonal peaks across time frames."""
+    return tonal_track(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        fs=fs,
+        axis_freq=axis_freq,
+        axis_time=axis_time,
+        method=method,
+    )
+
+
+@mcp.tool(name="order_track")
+def tool_order_track(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    shaft_rate_ref: str | None = None,
+    rpm_ref: str | None = None,
+    frame_len: int | None = None,
+    hop_len: int | None = None,
+) -> dict:
+    """Estimate an order-domain spectrum using a shaft rate or RPM reference."""
+    return order_track(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        shaft_rate_ref=shaft_rate_ref,
+        rpm_ref=rpm_ref,
+        frame_len=frame_len,
+        hop_len=hop_len,
+    )
+
+
+@mcp.tool(name="bispectrum")
+def tool_bispectrum(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    nperseg: int,
+    noverlap: int | None = None,
+    window: str = "hann",
+) -> dict:
+    """Estimate a segment-averaged bispectrum."""
+    return bispectrum(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        nperseg=nperseg,
+        noverlap=noverlap,
+        window=window,
     )
 
 
