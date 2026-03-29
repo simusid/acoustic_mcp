@@ -136,8 +136,16 @@ These tools are required for initial usable acoustic workflows.
 ### Filtering / Resampling
 11. `fir_apply`
 12. `iir_apply`
-13. `resample_poly`
-14. `decimate`
+13. `fir_design`
+14. `iir_design`
+15. `sos_apply`
+16. `resample_poly`
+17. `decimate`
+
+Notes:
+- `fir_design` and `iir_design` accept cutoff values in Hz when `fs` is provided.
+- If `fs` is omitted, cutoff is interpreted as normalized digital frequency relative to Nyquist, so `0.4` means `0.4 * Nyquist`.
+- `iir_design(output="ba")` writes an `.npz` bundle and returns `b_ref` / `a_ref` fragment URIs for `iir_apply`.
 
 ### Levels / Metrics
 15. `rms`

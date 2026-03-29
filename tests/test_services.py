@@ -25,10 +25,12 @@ from acoustic_mcp.services import (
     decimate,
     fftfreq,
     fir_apply,
+    fir_design,
     freq_to_bin,
     frame,
     gcc_phat,
     iir_apply,
+    iir_design,
     irfft,
     istft,
     list_files,
@@ -47,6 +49,7 @@ from acoustic_mcp.services import (
     scalar_to_text,
     spl,
     spectrogram,
+    sos_apply,
     stft,
     time_to_sample,
     time_vector,
@@ -395,6 +398,98 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(iir_state_result["ok"])
         self.assertIn("zf_ref", iir_state_result)
 
+    def test_fir_design_accepts_normalized_cutoff_and_filters_signal(self) -> None:
+        fs = 8000.0
+        t = np.arange(0, 4096, dtype=np.float64) / fs
+        x = np.sin(2 * np.pi * 400.0 * t) + 0.75 * np.sin(2 * np.pi * 2400.0 * t)
+
+        x_path = self.tmp_path / "x_lowpass.npy"
+        taps_path = self.tmp_path / "lp_taps.npy"
+        y_path = self.tmp_path / "y_lowpass.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        design_result = fir_design(
+            out_ref=to_uri(taps_path),
+            n=129,
+            cutoff=0.4,
+            fs=None,
+            pass_zero=True,
+            window="hann",
+        )
+        self.assertTrue(design_result["ok"])
+        self.assertIn("normalized digital frequency", " ".join(design_result["warnings"]))
+
+        taps = np.load(taps_path)
+        self.assertEqual(taps.shape, (129,))
+
+        apply_result = fir_apply(x_ref=to_uri(x_path), h_ref=to_uri(taps_path), out_ref=to_uri(y_path), mode="same")
+        self.assertTrue(apply_result["ok"])
+
+        X = np.fft.rfft(x)
+        Y = np.fft.rfft(np.load(y_path))
+        freqs = np.fft.rfftfreq(x.shape[-1], d=1.0 / fs)
+        low_bin = int(np.argmin(np.abs(freqs - 400.0)))
+        high_bin = int(np.argmin(np.abs(freqs - 2400.0)))
+
+        low_gain = abs(Y[low_bin]) / max(abs(X[low_bin]), 1e-12)
+        high_gain = abs(Y[high_bin]) / max(abs(X[high_bin]), 1e-12)
+        self.assertGreater(low_gain, 0.8)
+        self.assertLess(high_gain, 0.1)
+
+    def test_iir_design_supports_ba_and_sos_outputs(self) -> None:
+        fs = 8000.0
+        t = np.arange(0, 4096, dtype=np.float64) / fs
+        x = np.sin(2 * np.pi * 300.0 * t) + 0.5 * np.sin(2 * np.pi * 2500.0 * t)
+
+        x_path = self.tmp_path / "x_iir.npy"
+        sos_path = self.tmp_path / "filter_sos.npy"
+        ba_path = self.tmp_path / "filter_ba.npz"
+        y_sos_path = self.tmp_path / "y_sos.npy"
+        y_ba_path = self.tmp_path / "y_ba.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        sos_design = iir_design(
+            out_ref=to_uri(sos_path),
+            ftype="butter",
+            order=6,
+            cutoff=0.4,
+            output="sos",
+        )
+        self.assertTrue(sos_design["ok"])
+        self.assertEqual(np.load(sos_path).shape[-1], 6)
+
+        sos_apply_result = sos_apply(x_ref=to_uri(x_path), sos_ref=to_uri(sos_path), out_ref=to_uri(y_sos_path))
+        self.assertTrue(sos_apply_result["ok"])
+
+        ba_design = iir_design(
+            out_ref=to_uri(ba_path),
+            ftype="butter",
+            order=4,
+            cutoff=1600.0,
+            fs=fs,
+            output="ba",
+        )
+        self.assertTrue(ba_design["ok"])
+        self.assertIn("#b", ba_design["b_ref"])
+        self.assertIn("#a", ba_design["a_ref"])
+
+        ba_apply_result = iir_apply(
+            x_ref=to_uri(x_path),
+            b_ref=ba_design["b_ref"],
+            a_ref=ba_design["a_ref"],
+            out_ref=to_uri(y_ba_path),
+        )
+        self.assertTrue(ba_apply_result["ok"])
+
+        y_sos = np.load(y_sos_path)
+        y_ba = np.load(y_ba_path)
+        self.assertEqual(y_sos.shape, x.shape)
+        self.assertEqual(y_ba.shape, x.shape)
+        self.assertGreater(float(np.std(y_sos)), 0.1)
+        self.assertGreater(float(np.std(y_ba)), 0.1)
+
     def test_resample_poly_and_decimate(self) -> None:
         x = np.random.default_rng(2).standard_normal(300).astype(np.float64)
         x_path = self.tmp_path / "x_resample.npy"
@@ -456,6 +551,9 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertIn("stft\t", output)
         self.assertIn("gcc_phat\t", output)
+        self.assertIn("fir_design\t", output)
+        self.assertIn("iir_design\t", output)
+        self.assertIn("sos_apply\t", output)
         self.assertIn("write_text\t", output)
 
     def test_list_files_non_recursive(self) -> None:

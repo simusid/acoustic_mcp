@@ -118,6 +118,7 @@ def write_array_result(
     units: str = "normalized",
     channels: list[str] | str | None = None,
     warnings: list[str] | None = None,
+    extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     parsed = parse_file_uri(out_ref, "out_ref")
     path = _path_from_parsed(parsed)
@@ -135,6 +136,8 @@ def write_array_result(
             "tool": tool,
             "version": VERSION,
         }
+        if extra_meta:
+            meta.update(extra_meta)
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     except ToolError:
         raise

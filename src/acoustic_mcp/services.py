@@ -94,6 +94,82 @@ def _validate_nonnegative_float(name: str, value: float) -> float:
     return value_f
 
 
+def _coerce_float_sequence(name: str, value: Any) -> list[float]:
+    if isinstance(value, np.ndarray):
+        if value.ndim == 0:
+            candidates = [value.item()]
+        elif value.ndim == 1:
+            candidates = value.tolist()
+        else:
+            raise ToolError("E_PARAM_RANGE", f"{name} must be a scalar or 1D sequence", {name: value.tolist()})
+    elif isinstance(value, (list, tuple)):
+        candidates = list(value)
+    else:
+        candidates = [value]
+
+    try:
+        values = [float(item) for item in candidates]
+    except Exception as exc:
+        raise ToolError("E_PARAM_RANGE", f"{name} must contain numeric values", {name: value}) from exc
+
+    if not values:
+        raise ToolError("E_PARAM_RANGE", f"{name} must not be empty", {name: value})
+    if not np.all(np.isfinite(values)):
+        raise ToolError("E_PARAM_RANGE", f"{name} must be finite", {name: values})
+    return values
+
+
+def _normalize_fir_pass_zero(pass_zero: bool | str) -> bool | str:
+    if isinstance(pass_zero, bool):
+        return pass_zero
+
+    pass_zero_str = str(pass_zero).strip().lower()
+    allowed = {"lowpass", "highpass", "bandpass", "bandstop"}
+    if pass_zero_str not in allowed:
+        raise ToolError("E_PARAM_RANGE", "pass_zero must be bool or lowpass|highpass|bandpass|bandstop", {"pass_zero": pass_zero})
+    return pass_zero_str
+
+
+def _normalize_iir_btype(btype: str) -> str:
+    aliases = {
+        "low": "lowpass",
+        "lowpass": "lowpass",
+        "high": "highpass",
+        "highpass": "highpass",
+        "band": "bandpass",
+        "bandpass": "bandpass",
+        "stop": "bandstop",
+        "bandstop": "bandstop",
+    }
+    key = str(btype).strip().lower()
+    if key not in aliases:
+        raise ToolError("E_PARAM_RANGE", "btype must be lowpass|highpass|bandpass|bandstop", {"btype": btype})
+    return aliases[key]
+
+
+def _resolve_design_cutoff(cutoff: Any, fs: float | None) -> tuple[float | list[float], float | None, str]:
+    cutoff_values = _coerce_float_sequence("cutoff", cutoff)
+    if len(cutoff_values) > 1 and any(right <= left for left, right in zip(cutoff_values, cutoff_values[1:])):
+        raise ToolError("E_PARAM_RANGE", "cutoff values must be strictly increasing", {"cutoff": cutoff_values})
+
+    if fs is None:
+        upper = 1.0
+        units = "normalized_nyquist"
+    else:
+        upper = fs / 2.0
+        units = "Hz"
+
+    if any(value <= 0.0 or value >= upper for value in cutoff_values):
+        raise ToolError(
+            "E_PARAM_RANGE",
+            f"cutoff values must lie strictly inside (0, {upper:g})",
+            {"cutoff": cutoff_values, "fs": fs, "units": units},
+        )
+
+    resolved = cutoff_values[0] if len(cutoff_values) == 1 else cutoff_values
+    return resolved, fs, units
+
+
 def _uri_from_path(path: Path) -> str:
     return f"file://{path}"
 
@@ -1136,6 +1212,59 @@ def fir_apply(*, x_ref: str, h_ref: str, out_ref: str, mode: str = "same") -> di
         return safe_error_payload(exc)
 
 
+def fir_design(
+    *,
+    out_ref: str,
+    n: int,
+    cutoff: float | list[float],
+    fs: float | None = None,
+    pass_zero: bool | str = True,
+    window: str | tuple[str, float] = "hann",
+    scale: bool = True,
+) -> dict[str, Any]:
+    try:
+        n_i = _validate_positive_int("n", n, 1)
+        fs_val = None if fs is None else _resolve_fs(fs, {})
+        cutoff_use, _, freq_units = _resolve_design_cutoff(cutoff, fs_val)
+        pass_zero_use = _normalize_fir_pass_zero(pass_zero)
+
+        taps = spsig.firwin(
+            numtaps=n_i,
+            cutoff=cutoff_use,
+            window=window,
+            pass_zero=pass_zero_use,
+            scale=bool(scale),
+            fs=fs_val,
+        )
+        warnings: list[str] = []
+        if fs_val is None:
+            warnings.append("cutoff interpreted as normalized digital frequency relative to Nyquist")
+
+        return write_array_result(
+            array=np.asarray(taps, dtype=np.float64),
+            out_ref=out_ref,
+            tool="fir_design",
+            fs=fs_val,
+            axis_time=-1,
+            units="linear",
+            channels="mono",
+            warnings=warnings,
+            extra_meta={
+                "filter_family": "fir",
+                "numtaps": n_i,
+                "cutoff": cutoff_use,
+                "frequency_units": freq_units,
+                "pass_zero": pass_zero_use,
+                "window": window,
+                "scale": bool(scale),
+            },
+        )
+    except ValueError as exc:
+        return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid FIR design configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def iir_apply(
     *,
     x_ref: str,
@@ -1190,6 +1319,163 @@ def iir_apply(
         return payload
     except ValueError as exc:
         return safe_error_payload(ToolError("E_SHAPE_MISMATCH", "IIR filtering shape mismatch", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def iir_design(
+    *,
+    out_ref: str,
+    ftype: str,
+    order: int,
+    cutoff: float | list[float],
+    fs: float | None = None,
+    btype: str = "lowpass",
+    rp: float | None = None,
+    rs: float | None = None,
+    output: str = "sos",
+) -> dict[str, Any]:
+    try:
+        order_i = _validate_positive_int("order", order, 1)
+        fs_val = None if fs is None else _resolve_fs(fs, {})
+        cutoff_use, _, freq_units = _resolve_design_cutoff(cutoff, fs_val)
+        btype_use = _normalize_iir_btype(btype)
+        output_use = str(output).strip().lower()
+        if output_use not in {"ba", "sos"}:
+            raise ToolError("E_PARAM_RANGE", "output must be ba|sos", {"output": output})
+
+        kwargs: dict[str, Any] = {
+            "N": order_i,
+            "Wn": cutoff_use,
+            "btype": btype_use,
+            "ftype": str(ftype).strip().lower(),
+            "output": output_use,
+        }
+        if fs_val is not None:
+            kwargs["fs"] = fs_val
+        if rp is not None:
+            kwargs["rp"] = float(rp)
+        if rs is not None:
+            kwargs["rs"] = float(rs)
+
+        warnings: list[str] = []
+        if fs_val is None:
+            warnings.append("cutoff interpreted as normalized digital frequency relative to Nyquist")
+
+        if output_use == "sos":
+            sos = spsig.iirfilter(**kwargs)
+            return write_array_result(
+                array=np.asarray(sos, dtype=np.float64),
+                out_ref=out_ref,
+                tool="iir_design",
+                fs=fs_val,
+                axis_time=None,
+                units="linear",
+                channels=[],
+                warnings=warnings,
+                extra_meta={
+                    "filter_family": "iir",
+                    "representation": "sos",
+                    "ftype": kwargs["ftype"],
+                    "order": order_i,
+                    "btype": btype_use,
+                    "cutoff": cutoff_use,
+                    "frequency_units": freq_units,
+                    "rp": rp,
+                    "rs": rs,
+                },
+            )
+
+        out_path = ref_to_path(out_ref, "out_ref", allow_fragment=False)
+        if out_path.suffix.lower() != ".npz":
+            raise ToolError("E_REF_INVALID", "iir_design with output='ba' requires out_ref to end with .npz", {"path": str(out_path)})
+
+        b, a = spsig.iirfilter(**kwargs)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(out_path, b=np.asarray(b, dtype=np.float64), a=np.asarray(a, dtype=np.float64))
+        payload = write_file_result(
+            out_ref=out_ref,
+            tool="iir_design",
+            fs=fs_val,
+            shape=[int(len(b)), int(len(a))],
+            dtype="float64",
+            axis_time=None,
+            units="linear",
+            channels=[],
+            warnings=warnings,
+            extra_meta={
+                "filter_family": "iir",
+                "representation": "ba",
+                "bundle_keys": ["b", "a"],
+                "ftype": kwargs["ftype"],
+                "order": order_i,
+                "btype": btype_use,
+                "cutoff": cutoff_use,
+                "frequency_units": freq_units,
+                "rp": rp,
+                "rs": rs,
+            },
+        )
+        payload["b_ref"] = f"{out_ref}#b"
+        payload["a_ref"] = f"{out_ref}#a"
+        return payload
+    except ValueError as exc:
+        return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid IIR design configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def sos_apply(
+    *,
+    x_ref: str,
+    sos_ref: str,
+    out_ref: str,
+    axis: int = -1,
+    zi_ref: str | None = None,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        sos, _ = load_array(sos_ref, "sos_ref")
+        if sos.ndim != 2 or sos.shape[-1] != 6:
+            raise ToolError("E_SHAPE_MISMATCH", "sos_ref must be a 2D array with shape (n_sections, 6)", {"shape": list(sos.shape)})
+
+        axis_n = _normalize_axis(axis, x.ndim)
+        zf = None
+        if zi_ref is None:
+            y = spsig.sosfilt(sos, x, axis=axis_n)
+        else:
+            zi, _ = load_array(zi_ref, "zi_ref")
+            y, zf = spsig.sosfilt(sos, x, axis=axis_n, zi=zi)
+
+        payload = write_array_result(
+            array=np.asarray(y),
+            out_ref=out_ref,
+            tool="sos_apply",
+            fs=meta.get("fs"),
+            axis_time=meta.get("axis_time", -1),
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+            extra_meta={"representation": "sos"},
+        )
+
+        if zf is not None:
+            out_path = ref_to_path(out_ref, "out_ref", allow_fragment=False)
+            zf_path = out_path.with_name(f"{out_path.stem}.zf.npy")
+            zf_ref = _uri_from_path(zf_path)
+            write_array_result(
+                array=np.asarray(zf),
+                out_ref=zf_ref,
+                tool="sos_apply_zf",
+                fs=meta.get("fs"),
+                axis_time=None,
+                units=meta.get("units", "normalized"),
+                channels=meta.get("channels", "mono"),
+            )
+            payload["zf_ref"] = zf_ref
+
+        return payload
+    except ValueError as exc:
+        return safe_error_payload(ToolError("E_SHAPE_MISMATCH", "SOS filtering shape mismatch", {"message": str(exc)}))
     except Exception as exc:
         return safe_error_payload(exc)
 

@@ -14,10 +14,12 @@ from .services import (
     decimate,
     fftfreq,
     fir_apply,
+    fir_design,
     freq_to_bin,
     frame,
     gcc_phat,
     iir_apply,
+    iir_design,
     irfft,
     istft,
     list_files,
@@ -36,6 +38,7 @@ from .services import (
     scalar_to_text,
     spl,
     spectrogram,
+    sos_apply,
     stft,
     time_to_sample,
     time_vector,
@@ -273,6 +276,20 @@ def tool_fir_apply(x_ref: str, h_ref: str, out_ref: str, mode: str = "same") -> 
     return fir_apply(x_ref=x_ref, h_ref=h_ref, out_ref=out_ref, mode=mode)
 
 
+@mcp.tool(name="fir_design")
+def tool_fir_design(
+    out_ref: str,
+    n: int,
+    cutoff: float | list[float],
+    fs: float | None = None,
+    pass_zero: bool | str = True,
+    window: tuple[str, float] | str = "hann",
+    scale: bool = True,
+) -> dict:
+    """Design an FIR filter from a normalized or Hz cutoff."""
+    return fir_design(out_ref=out_ref, n=n, cutoff=cutoff, fs=fs, pass_zero=pass_zero, window=window, scale=scale)
+
+
 @mcp.tool(name="iir_apply")
 def tool_iir_apply(
     x_ref: str,
@@ -284,6 +301,44 @@ def tool_iir_apply(
 ) -> dict:
     """Apply IIR filter coefficients."""
     return iir_apply(x_ref=x_ref, b_ref=b_ref, a_ref=a_ref, out_ref=out_ref, axis=axis, zi_ref=zi_ref)
+
+
+@mcp.tool(name="iir_design")
+def tool_iir_design(
+    out_ref: str,
+    ftype: str,
+    order: int,
+    cutoff: float | list[float],
+    fs: float | None = None,
+    btype: str = "lowpass",
+    rp: float | None = None,
+    rs: float | None = None,
+    output: str = "sos",
+) -> dict:
+    """Design an IIR filter as SOS or b/a coefficients."""
+    return iir_design(
+        out_ref=out_ref,
+        ftype=ftype,
+        order=order,
+        cutoff=cutoff,
+        fs=fs,
+        btype=btype,
+        rp=rp,
+        rs=rs,
+        output=output,
+    )
+
+
+@mcp.tool(name="sos_apply")
+def tool_sos_apply(
+    x_ref: str,
+    sos_ref: str,
+    out_ref: str,
+    axis: int = -1,
+    zi_ref: str | None = None,
+) -> dict:
+    """Apply an IIR filter in second-order-sections form."""
+    return sos_apply(x_ref=x_ref, sos_ref=sos_ref, out_ref=out_ref, axis=axis, zi_ref=zi_ref)
 
 
 @mcp.tool(name="resample_poly")

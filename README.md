@@ -92,8 +92,8 @@ This is the recommended baseline for implementation of the undersea-acoustics co
 - `fir_apply(x_ref, h_ref, out_ref, mode="same")`
 - `iir_apply(x_ref, b_ref, a_ref, out_ref, axis=-1, zi_ref=None)`
 - `sos_apply(x_ref, sos_ref, out_ref, axis=-1, zi_ref=None)`
-- `fir_design(out_ref, n, cutoff, fs, pass_zero=True, window="hann")`
-- `iir_design(out_ref, ftype, order, cutoff, fs, btype="lowpass", rp=None, rs=None, output="sos")`
+- `fir_design(out_ref, n, cutoff, fs=None, pass_zero=True, window="hann")`
+- `iir_design(out_ref, ftype, order, cutoff, fs=None, btype="lowpass", rp=None, rs=None, output="sos")`
 - `resample_poly(x_ref, out_ref, up, down, axis=-1, window=("kaiser", 5.0))`
 - `resample(x_ref, out_ref, fs_in, fs_out, axis=-1, method="polyphase")`
 - `decimate(x_ref, out_ref, factor, axis=-1, ftype="iir", zero_phase=True)`
@@ -240,8 +240,11 @@ This repository now includes a minimal Python MCP server with the following impl
 - `overlap_add`
 - `spectrogram`
 - `welch_psd`
+- `fir_design`
 - `fir_apply`
+- `iir_design`
 - `iir_apply`
+- `sos_apply`
 - `resample_poly`
 - `decimate`
 - `rms`
@@ -259,6 +262,11 @@ Support and workflow utilities currently implemented:
 - `write_text`
 - `read_text`
 - `scalar_to_text`
+
+Digital filtering note:
+- `fir_design` and `iir_design` accept either cutoff frequencies in Hz (`fs` provided) or normalized digital cutoff values relative to Nyquist (`fs` omitted). For example, a cutoff of `0.4` means `0.4 * Nyquist`.
+- `iir_design(output="ba")` writes a `.npz` bundle and returns `b_ref` / `a_ref` fragment URIs ready for `iir_apply`.
+- `iir_design(output="sos")` pairs naturally with `sos_apply` for numerically stable higher-order filtering.
 
 Code location:
 - `src/acoustic_mcp/services.py` (tool logic + validation)
