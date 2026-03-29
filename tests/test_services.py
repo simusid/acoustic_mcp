@@ -50,6 +50,7 @@ from acoustic_mcp.services import (
     stft,
     time_to_sample,
     time_vector,
+    wav_sample_rate,
     welch_psd,
     window_blackman,
     window_hamming,
@@ -525,6 +526,28 @@ class ServiceTests(unittest.TestCase):
         meta = json.loads(Path(str(out_array) + ".meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["tool"], "read_wav")
         self.assertEqual(meta["fs"], 16000.0)
+
+    def test_wav_sample_rate(self) -> None:
+        x = np.linspace(-0.1, 0.1, 400, dtype=np.float32)
+        x_path = self.tmp_path / "wav_sr.npy"
+        np.save(x_path, x)
+
+        wav_path = self.tmp_path / "wav_sr.wav"
+        write_result = write_wav(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(wav_path),
+            fs=2000,
+            axis_time=-1,
+            subtype="FLOAT",
+        )
+        self.assertTrue(write_result["ok"])
+
+        sample_rate_result = wav_sample_rate(in_ref=to_uri(wav_path))
+        self.assertTrue(sample_rate_result["ok"])
+        self.assertEqual(sample_rate_result["sample_rate_hz"], 2000.0)
+        self.assertEqual(sample_rate_result["frames"], 400)
+        self.assertEqual(sample_rate_result["channels"], 1)
+        self.assertAlmostEqual(sample_rate_result["duration_s"], 0.2)
 
     def test_write_and_read_text(self) -> None:
         answer_path = self.tmp_path / "answer.txt"

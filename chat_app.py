@@ -54,6 +54,7 @@ MCP_ALLOWED_TOOLS = [
     "stft",
     "time_to_sample",
     "time_vector",
+    "wav_sample_rate",
     "welch_psd",
     "window_blackman",
     "window_hamming",

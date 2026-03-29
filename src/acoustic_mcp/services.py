@@ -1439,6 +1439,30 @@ def gcc_phat(
         return safe_error_payload(exc)
 
 
+def wav_sample_rate(*, in_ref: str) -> dict[str, Any]:
+    try:
+        in_path = ref_to_path(in_ref, "in_ref")
+        _validate_audio_input(in_path, ".wav", "in_ref")
+
+        info = sf.info(in_path)
+        samplerate = float(info.samplerate)
+        frames = int(info.frames)
+        channels = int(info.channels)
+        duration_s = 0.0 if samplerate <= 0 else frames / samplerate
+
+        return {
+            "ok": True,
+            "in_ref": in_ref,
+            "sample_rate_hz": samplerate,
+            "channels": channels,
+            "frames": frames,
+            "duration_s": duration_s,
+            "warnings": [],
+        }
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def read_wav(*, in_ref: str, out_ref: str, mono: bool = False, dtype: str = "float32") -> dict[str, Any]:
     try:
         in_path = ref_to_path(in_ref, "in_ref")

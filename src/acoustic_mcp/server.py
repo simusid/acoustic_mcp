@@ -39,6 +39,7 @@ from .services import (
     stft,
     time_to_sample,
     time_vector,
+    wav_sample_rate,
     welch_psd,
     window_blackman,
     window_hamming,
@@ -382,6 +383,12 @@ def tool_gcc_phat(
 ) -> dict:
     """Estimate delay using generalized cross-correlation with PHAT weighting."""
     return gcc_phat(x_ref=x_ref, y_ref=y_ref, out_ref=out_ref, fs=fs, max_tau=max_tau, interp=interp)
+
+
+@mcp.tool(name="wav_sample_rate")
+def tool_wav_sample_rate(in_ref: str) -> dict:
+    """Read WAV header metadata and return the sample rate."""
+    return wav_sample_rate(in_ref=in_ref)
 
 
 @mcp.tool(name="read_wav")
