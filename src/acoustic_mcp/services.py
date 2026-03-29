@@ -174,6 +174,47 @@ def _uri_from_path(path: Path) -> str:
     return f"file://{path}"
 
 
+def _normalize_table_column(column: int, n_columns: int, name: str = "column") -> int:
+    try:
+        column_i = int(column)
+    except Exception as exc:
+        raise ToolError("E_PARAM_RANGE", f"{name} must be an integer", {name: column}) from exc
+    if column_i < 0:
+        column_i += n_columns
+    if column_i < 0 or column_i >= n_columns:
+        raise ToolError("E_PARAM_RANGE", f"{name} is out of range", {name: column, "n_columns": n_columns})
+    return column_i
+
+
+def _json_safe_scalar(value: Any) -> Any:
+    scalar = value.item() if isinstance(value, np.generic) else value
+    if isinstance(scalar, (np.bool_, bool)):
+        return bool(scalar)
+    if isinstance(scalar, (np.integer, int)):
+        return int(scalar)
+    if isinstance(scalar, (np.floating, float)):
+        return float(scalar)
+    if isinstance(scalar, (np.complexfloating, complex)):
+        return {"real": float(np.real(scalar)), "imag": float(np.imag(scalar))}
+    return scalar
+
+
+def _json_safe_array_preview(x: np.ndarray) -> Any:
+    if x.ndim == 0:
+        return _json_safe_scalar(x.item())
+    if x.ndim == 1:
+        return [_json_safe_scalar(value) for value in x]
+    return [[_json_safe_scalar(value) for value in row] for row in x]
+
+
+def _table_preview_rows(table: np.ndarray, columns: list[str], limit: int) -> list[dict[str, Any]]:
+    preview = np.asarray(table[:limit])
+    return [
+        {column: _json_safe_scalar(value) for column, value in zip(columns, row, strict=True)}
+        for row in preview
+    ]
+
+
 def _complex_dtype_for_input(x: np.ndarray) -> np.dtype[np.complexfloating[Any, Any]]:
     return np.dtype(np.complex64 if x.dtype in {np.dtype(np.float32), np.dtype(np.complex64)} else np.complex128)
 
@@ -810,6 +851,166 @@ def scalar_to_text(
         )
         payload["text"] = text
         payload["value"] = value
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def write_array_literal(
+    *,
+    values: Any,
+    out_ref: str,
+    dtype: str = "float64",
+    shape: list[int] | None = None,
+    fs: float | None = None,
+    axis_time: int | None = None,
+    units: str = "normalized",
+) -> dict[str, Any]:
+    try:
+        try:
+            dtype_use = np.dtype(dtype)
+        except Exception as exc:
+            raise ToolError("E_PARAM_RANGE", "dtype must be a valid NumPy dtype string", {"dtype": dtype}) from exc
+        if dtype_use.kind not in {"b", "i", "u", "f", "c"}:
+            raise ToolError("E_DTYPE_UNSUPPORTED", "dtype must be numeric", {"dtype": str(dtype_use)})
+
+        array = np.asarray(values, dtype=dtype_use)
+        if array.ndim == 0:
+            array = array.reshape(1)
+
+        if shape is not None:
+            try:
+                shape_values = [int(dim) for dim in shape]
+            except Exception as exc:
+                raise ToolError("E_PARAM_RANGE", "shape must contain integers", {"shape": shape}) from exc
+            if any(dim < 0 for dim in shape_values):
+                raise ToolError("E_PARAM_RANGE", "shape dimensions must be >= 0", {"shape": shape_values})
+            expected_size = int(np.prod(shape_values, dtype=np.int64))
+            if expected_size != int(array.size):
+                raise ToolError(
+                    "E_SHAPE_MISMATCH",
+                    "shape is incompatible with values",
+                    {"shape": shape_values, "size": int(array.size)},
+                )
+            array = array.reshape(shape_values)
+
+        return write_array_result(
+            array=np.asarray(array),
+            out_ref=out_ref,
+            tool="write_array_literal",
+            fs=fs,
+            axis_time=axis_time,
+            units=str(units),
+            channels=[],
+            extra_meta={"source": "literal"},
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def array_head(*, x_ref: str, rows: int = 8, cols: int = 8) -> dict[str, Any]:
+    try:
+        rows_i = _validate_positive_int("rows", rows, 1)
+        cols_i = _validate_positive_int("cols", cols, 1)
+        x, meta = load_array(x_ref, "x_ref")
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "x_ref": x_ref,
+            "shape": list(x.shape),
+            "dtype": str(x.dtype),
+            "axis_time": meta.get("axis_time"),
+            "units": meta.get("units"),
+            "columns": meta.get("columns"),
+            "warnings": [],
+        }
+
+        columns_meta = meta.get("columns")
+        if x.ndim == 0:
+            payload["value"] = _json_safe_scalar(x.item())
+        elif x.ndim == 1:
+            head = np.asarray(x[:rows_i])
+            payload["values"] = _json_safe_array_preview(head)
+            payload["rows_returned"] = int(head.shape[0])
+            payload["truncated"] = bool(x.shape[0] > head.shape[0])
+        elif x.ndim == 2:
+            head = np.asarray(x[:rows_i, :cols_i])
+            payload["rows_returned"] = int(head.shape[0])
+            payload["cols_returned"] = int(head.shape[1]) if head.ndim == 2 else 0
+            payload["truncated_rows"] = bool(x.shape[0] > head.shape[0])
+            payload["truncated_cols"] = bool(x.shape[1] > head.shape[1])
+            if isinstance(columns_meta, list) and len(columns_meta) == x.shape[1] and cols_i >= x.shape[1]:
+                payload["rows"] = _table_preview_rows(np.asarray(x[:rows_i]), columns_meta, rows_i)
+            else:
+                payload["values"] = _json_safe_array_preview(head)
+        else:
+            raise ToolError("E_SHAPE_MISMATCH", "array_head supports only scalar, 1D, or 2D arrays", {"shape": list(x.shape)})
+
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def topk_rows(
+    *,
+    x_ref: str,
+    out_ref: str,
+    k: int = 10,
+    column: int = -1,
+    descending: bool = True,
+) -> dict[str, Any]:
+    try:
+        k_i = _validate_positive_int("k", k, 1)
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "topk_rows requires a real-valued array", {"dtype": str(x.dtype)})
+
+        if x.ndim == 1:
+            values = np.asarray(x, dtype=np.float64)
+            table = np.column_stack((np.arange(values.shape[0], dtype=np.float64), values))
+            columns = ["source_index", "value"]
+            column_i = 1
+        elif x.ndim == 2:
+            table = np.asarray(x)
+            column_i = _normalize_table_column(column, table.shape[1], "column")
+            columns_meta = meta.get("columns")
+            columns = columns_meta if isinstance(columns_meta, list) and len(columns_meta) == table.shape[1] else []
+        else:
+            raise ToolError("E_SHAPE_MISMATCH", "topk_rows supports only 1D or 2D arrays", {"shape": list(x.shape)})
+
+        if table.shape[0] == 0:
+            subset = table[:0]
+            order = np.empty((0,), dtype=np.int64)
+        else:
+            order = np.argsort(np.asarray(table[:, column_i], dtype=np.float64), kind="stable")
+            if bool(descending):
+                order = order[::-1]
+            order = order[:k_i]
+            subset = table[order]
+
+        payload = write_array_result(
+            array=np.asarray(subset),
+            out_ref=out_ref,
+            tool="topk_rows",
+            fs=meta.get("fs"),
+            axis_time=None,
+            units=meta.get("units", "normalized"),
+            channels=[],
+            extra_meta={
+                "columns": columns if columns else None,
+                "source_ref": x_ref,
+                "source_shape": list(x.shape),
+                "sort_column": int(column_i),
+                "sort_column_name": columns[column_i] if columns else None,
+                "descending": bool(descending),
+            },
+        )
+        payload["count"] = int(subset.shape[0]) if subset.ndim > 0 else int(subset.size)
+        payload["selected_indices"] = order.astype(np.int64).tolist()
+        if columns:
+            payload["rows"] = _table_preview_rows(np.asarray(subset), columns, min(k_i, subset.shape[0]))
+        else:
+            payload["values"] = _json_safe_array_preview(np.asarray(subset))
         return payload
     except Exception as exc:
         return safe_error_payload(exc)
@@ -3367,6 +3568,52 @@ def hilbert(*, x_ref: str, out_ref: str, axis: int = -1) -> dict[str, Any]:
         return safe_error_payload(exc)
 
 
+def envelope(
+    *,
+    x_ref: str,
+    out_ref: str,
+    method: str = "hilbert",
+    lp_cutoff: float | None = None,
+    fs: float | None = None,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "envelope input must be real-valued", {"dtype": str(x.dtype)})
+
+        method_use = str(method).strip().lower()
+        if method_use != "hilbert":
+            raise ToolError("E_PARAM_RANGE", "method must be hilbert", {"method": method})
+
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time, -1)
+        env = np.abs(spsig.hilbert(x_time_last, axis=-1))
+
+        fs_out = meta.get("fs") if fs is None else _resolve_fs(fs, {})
+        if lp_cutoff is not None:
+            fs_filter = _resolve_fs(fs, meta)
+            cutoff_hz = float(lp_cutoff)
+            if cutoff_hz <= 0.0 or cutoff_hz >= (fs_filter / 2.0):
+                raise ToolError("E_PARAM_RANGE", "lp_cutoff must lie in (0, fs/2)", {"lp_cutoff": cutoff_hz, "fs": fs_filter})
+            sos = spsig.butter(4, cutoff_hz, btype="lowpass", fs=fs_filter, output="sos")
+            env = spsig.sosfiltfilt(sos, env, axis=-1)
+
+        out = np.moveaxis(np.asarray(env, dtype=np.float64), -1, axis_time)
+        return write_array_result(
+            array=out,
+            out_ref=out_ref,
+            tool="envelope",
+            fs=fs_out,
+            axis_time=axis_time,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+            extra_meta={"method": method_use, "lp_cutoff": None if lp_cutoff is None else float(lp_cutoff)},
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def instantaneous_amplitude(*, xa_ref: str, out_ref: str, axis: int = -1) -> dict[str, Any]:
     try:
         xa, meta = load_array(xa_ref, "xa_ref")
@@ -3451,6 +3698,53 @@ def instantaneous_frequency(
             units="Hz",
             channels=meta.get("channels", "mono"),
             extra_meta={"diff_method": method},
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def mean(*, x_ref: str, out_ref: str, axis: int = -1, keepdims: bool = False) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        axis_n = _normalize_axis(axis, x.ndim)
+
+        y = np.mean(x, axis=axis_n, keepdims=keepdims)
+        axis_time = _reduced_axis_time(meta.get("axis_time", -1), axis_n, keepdims, x.ndim)
+        return write_array_result(
+            array=np.asarray(y),
+            out_ref=out_ref,
+            tool="mean",
+            fs=meta.get("fs"),
+            axis_time=axis_time,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def percentile(*, x_ref: str, out_ref: str, p: float, axis: int = -1, keepdims: bool = False) -> dict[str, Any]:
+    try:
+        p_v = float(p)
+        if not (0.0 <= p_v <= 100.0):
+            raise ToolError("E_PARAM_RANGE", "p must lie in [0, 100]", {"p": p})
+
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "percentile does not support complex arrays", {"dtype": str(x.dtype)})
+
+        axis_n = _normalize_axis(axis, x.ndim)
+        y = np.percentile(np.asarray(x, dtype=np.float64), q=p_v, axis=axis_n, keepdims=keepdims)
+        axis_time = _reduced_axis_time(meta.get("axis_time", -1), axis_n, keepdims, x.ndim)
+        return write_array_result(
+            array=np.asarray(y, dtype=np.float64),
+            out_ref=out_ref,
+            tool="percentile",
+            fs=meta.get("fs"),
+            axis_time=axis_time,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+            extra_meta={"p": p_v},
         )
     except Exception as exc:
         return safe_error_payload(exc)

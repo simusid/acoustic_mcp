@@ -8,6 +8,7 @@ import sys
 from mcp.server.fastmcp import FastMCP
 
 from .services import (
+    array_head,
     bin_to_freq,
     bispectrum,
     cfar_detect,
@@ -20,6 +21,7 @@ from .services import (
     decimate,
     demon_demodulate,
     energy_detect,
+    envelope,
     fft,
     fftfreq,
     fir_apply,
@@ -40,12 +42,14 @@ from .services import (
     line_detect,
     log_mel_spectrogram,
     lofar_spectrogram,
+    mean,
     modulation_spectrum,
     order_track,
     overlap_add,
     partial_track,
     peak,
     peak_to_peak,
+    percentile,
     read_text,
     read_mp3,
     read_wav,
@@ -65,11 +69,13 @@ from .services import (
     time_to_sample,
     time_vector,
     tonal_track,
+    topk_rows,
     wav_sample_rate,
     welch_psd,
     window_blackman,
     window_hamming,
     window_hann,
+    write_array_literal,
     write_text,
     harmonic_grouping,
     inharmonic_series_fit,
@@ -788,6 +794,18 @@ def tool_hilbert(x_ref: str, out_ref: str, axis: int = -1) -> dict:
     return hilbert(x_ref=x_ref, out_ref=out_ref, axis=axis)
 
 
+@mcp.tool(name="envelope")
+def tool_envelope(
+    x_ref: str,
+    out_ref: str,
+    method: str = "hilbert",
+    lp_cutoff: float | None = None,
+    fs: float | None = None,
+) -> dict:
+    """Compute an amplitude envelope, optionally low-pass filtered."""
+    return envelope(x_ref=x_ref, out_ref=out_ref, method=method, lp_cutoff=lp_cutoff, fs=fs)
+
+
 @mcp.tool(name="instantaneous_amplitude")
 def tool_instantaneous_amplitude(xa_ref: str, out_ref: str, axis: int = -1) -> dict:
     """Compute amplitude envelope from an analytic signal."""
@@ -816,6 +834,18 @@ def tool_instantaneous_frequency(
 def tool_rms(x_ref: str, out_ref: str, axis: int = -1, keepdims: bool = False) -> dict:
     """Compute RMS along a target axis."""
     return rms(x_ref=x_ref, out_ref=out_ref, axis=axis, keepdims=keepdims)
+
+
+@mcp.tool(name="mean")
+def tool_mean(x_ref: str, out_ref: str, axis: int = -1, keepdims: bool = False) -> dict:
+    """Compute the mean along a target axis."""
+    return mean(x_ref=x_ref, out_ref=out_ref, axis=axis, keepdims=keepdims)
+
+
+@mcp.tool(name="percentile")
+def tool_percentile(x_ref: str, out_ref: str, p: float, axis: int = -1, keepdims: bool = False) -> dict:
+    """Compute a percentile along a target axis."""
+    return percentile(x_ref=x_ref, out_ref=out_ref, p=p, axis=axis, keepdims=keepdims)
 
 
 @mcp.tool(name="peak")
@@ -931,6 +961,38 @@ def tool_write_mp3(
 def tool_list_files(directory_path: str, recursive: bool = False) -> dict:
     """List files contained in a directory path."""
     return list_files(directory_path=directory_path, recursive=recursive)
+
+
+@mcp.tool(name="write_array_literal")
+def tool_write_array_literal(
+    values: object,
+    out_ref: str,
+    dtype: str = "float64",
+    shape: list[int] | None = None,
+    fs: float | None = None,
+    axis_time: int | None = None,
+    units: str = "normalized",
+) -> dict:
+    """Write literal numeric values to a .npy/.npz array reference."""
+    return write_array_literal(values=values, out_ref=out_ref, dtype=dtype, shape=shape, fs=fs, axis_time=axis_time, units=units)
+
+
+@mcp.tool(name="array_head")
+def tool_array_head(x_ref: str, rows: int = 8, cols: int = 8) -> dict:
+    """Return a small JSON preview of a scalar, vector, or 2D array/table."""
+    return array_head(x_ref=x_ref, rows=rows, cols=cols)
+
+
+@mcp.tool(name="topk_rows")
+def tool_topk_rows(
+    x_ref: str,
+    out_ref: str,
+    k: int = 10,
+    column: int = -1,
+    descending: bool = True,
+) -> dict:
+    """Sort a real-valued vector/table by one column and write the top rows."""
+    return topk_rows(x_ref=x_ref, out_ref=out_ref, k=k, column=column, descending=descending)
 
 
 @mcp.tool(name="write_text")

@@ -280,9 +280,12 @@ This repository now includes a minimal Python MCP server with the following impl
 - `correlate`
 - `xcorr_normalized`
 - `hilbert`
+- `envelope`
 - `instantaneous_amplitude`
 - `instantaneous_phase`
 - `instantaneous_frequency`
+- `mean`
+- `percentile`
 - `rms`
 - `peak`
 - `peak_to_peak`
@@ -295,6 +298,9 @@ Support and workflow utilities currently implemented:
 - `read_mp3`
 - `write_mp3`
 - `list_files`
+- `write_array_literal`
+- `array_head`
+- `topk_rows`
 - `write_text`
 - `read_text`
 - `scalar_to_text`
@@ -358,6 +364,9 @@ export OPENAI_BASE_URL="https://api.openai.com/v1"
 export OPENAI_MODEL="gpt-4.1-mini"
 export MCP_SERVER_URL="http://127.0.0.1:8000/mcp"
 export OPENAI_TOOL_MODE="auto"
+export OPENAI_MAX_TOOL_ROUNDS="24"
+export OPENAI_TIMEOUT_SECONDS="0"
+export OPENAI_MAX_RETRIES="2"
 
 python3 chat_app.py
 ```
@@ -368,6 +377,22 @@ Then open: `http://127.0.0.1:5001`
 - `auto` (default): try MCP tool type first; if backend only supports `function` tools, automatically fall back to a function bridge that calls this MCP server.
 - `mcp`: force native MCP tool type.
 - `function`: force function-bridge mode.
+
+`OPENAI_MAX_TOOL_ROUNDS`:
+- default: `24`
+- applies to `function` tool mode (including `auto` after fallback)
+- a "round" means one model response that requests one or more tool calls, followed by executing those tool calls and returning their results to the model
+- increase this for long multi-step workflows that need many sequential tool-use iterations
+
+`OPENAI_TIMEOUT_SECONDS`:
+- optional override for the OpenAI client request timeout
+- set to `0` or `none` to disable the client timeout
+- useful for long-running model responses or slow local OpenAI-compatible backends
+- if a timeout occurs, the Flask app returns an explicit timeout error to the UI
+
+`OPENAI_MAX_RETRIES`:
+- default: `2`
+- controls automatic retries in the OpenAI client for transient failures
 
 Compatibility note:
 - The Flask app does not rely on `previous_response_id` so it works with OpenAI-compatible backends (for example llama.cpp) that do not implement that field.

@@ -12,7 +12,7 @@ import anyio
 from flask import Flask, jsonify, render_template_string, request, session
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "dev-only-secret-change-me")
@@ -28,6 +28,7 @@ SYSTEM_PROMPT = (
 )
 
 MCP_ALLOWED_TOOLS_FALLBACK = [
+    "array_head",
     "bin_to_freq",
     "bispectrum",
     "cfar_detect",
@@ -40,6 +41,7 @@ MCP_ALLOWED_TOOLS_FALLBACK = [
     "decimate",
     "demon_demodulate",
     "energy_detect",
+    "envelope",
     "fft",
     "fir_apply",
     "fir_design",
@@ -62,12 +64,14 @@ MCP_ALLOWED_TOOLS_FALLBACK = [
     "list_files",
     "lofar_spectrogram",
     "log_mel_spectrogram",
+    "mean",
     "modulation_spectrum",
     "order_track",
     "overlap_add",
     "partial_track",
     "peak",
     "peak_to_peak",
+    "percentile",
     "read_text",
     "read_mp3",
     "read_wav",
@@ -87,11 +91,13 @@ MCP_ALLOWED_TOOLS_FALLBACK = [
     "time_to_sample",
     "time_vector",
     "tonal_track",
+    "topk_rows",
     "wav_sample_rate",
     "welch_psd",
     "window_blackman",
     "window_hamming",
     "window_hann",
+    "write_array_literal",
     "write_mp3",
     "write_text",
     "write_wav",
@@ -279,11 +285,44 @@ def _required_env(name: str) -> str:
     return value
 
 
+def _openai_timeout() -> float | None:
+    raw_value = os.getenv("OPENAI_TIMEOUT_SECONDS", "").strip().lower()
+    if not raw_value:
+        return None
+    if raw_value in {"none", "off", "disable", "disabled", "0"}:
+        return None
+    try:
+        timeout = float(raw_value)
+    except ValueError as exc:
+        raise RuntimeError("OPENAI_TIMEOUT_SECONDS must be a positive number or 0/none to disable") from exc
+    if timeout <= 0:
+        return None
+    return timeout
+
+
+def _openai_max_retries() -> int:
+    raw_value = os.getenv("OPENAI_MAX_RETRIES", "2").strip()
+    try:
+        retries = int(raw_value)
+    except ValueError as exc:
+        raise RuntimeError("OPENAI_MAX_RETRIES must be an integer >= 0") from exc
+    if retries < 0:
+        raise RuntimeError("OPENAI_MAX_RETRIES must be an integer >= 0")
+    return retries
+
+
 def _get_client_and_model() -> tuple[OpenAI, str]:
     api_key = _required_env("OPENAI_API_KEY")
     base_url = _required_env("OPENAI_BASE_URL")
     model = _required_env("OPENAI_MODEL")
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    timeout = _openai_timeout()
+    max_retries = _openai_max_retries()
+    client = OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=timeout,
+        max_retries=max_retries,
+    )
     return client, model
 
 
@@ -545,8 +584,47 @@ def _history_to_input(history: list[dict[str, str]]) -> list[dict[str, str]]:
     return items
 
 
+def _create_model_response(client: OpenAI, *, model: str, input: Any, tools: Any = None, tool_choice: str | None = None) -> Any:
+    request_summary = {
+        "model": model,
+        "has_tools": bool(tools),
+        "tool_choice": tool_choice,
+        "input_items": len(input) if isinstance(input, list) else None,
+    }
+    app.logger.info("OpenAI response start: %s", _summarize_for_log(request_summary))
+    started = time.perf_counter()
+    try:
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "input": input,
+        }
+        if tools is not None:
+            kwargs["tools"] = tools
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
+        response = client.responses.create(**kwargs)
+    except APITimeoutError:
+        elapsed = time.perf_counter() - started
+        app.logger.exception("OpenAI response timeout after %.2fs", elapsed)
+        raise
+    except Exception:
+        elapsed = time.perf_counter() - started
+        app.logger.exception("OpenAI response error after %.2fs", elapsed)
+        raise
+
+    elapsed = time.perf_counter() - started
+    app.logger.info(
+        "OpenAI response success: elapsed=%.2fs output_items=%s has_text=%s",
+        elapsed,
+        len(getattr(response, "output", []) or []),
+        bool(_extract_text(response).strip()),
+    )
+    return response
+
+
 def _chat_with_remote_mcp(client: OpenAI, model: str, input_items: list[dict[str, str]]) -> Any:
-    response = client.responses.create(
+    response = _create_model_response(
+        client,
         model=model,
         input=input_items,
         tools=[_mcp_tool()],
@@ -574,7 +652,8 @@ def _chat_with_function_bridge(
 
     for round_idx in range(max_tool_rounds):
         app.logger.info("Function-bridge round %d/%d: requesting model response", round_idx + 1, max_tool_rounds)
-        response = client.responses.create(
+        response = _create_model_response(
+            client,
             model=model,
             input=working_input,
             tools=function_tools,
@@ -658,7 +737,8 @@ def _chat_with_function_bridge(
         raise RuntimeError("No response received from model")
     if _response_function_calls(response) or not _extract_text(response).strip():
         app.logger.info("Function-bridge: requesting final synthesis response with tools disabled")
-        response = client.responses.create(
+        response = _create_model_response(
+            client,
             model=model,
             input=working_input,
         )
@@ -754,6 +834,22 @@ def chat() -> Any:
                         session["resolved_tool_mode"] = "function"
                 else:
                     raise
+    except APITimeoutError:
+        return (
+            jsonify(
+                {
+                    "error": (
+                        "OpenAI request timed out. Increase OPENAI_TIMEOUT_SECONDS, reduce workload, "
+                        "or switch to a faster model/backend."
+                    )
+                }
+            ),
+            504,
+        )
+    except APIConnectionError as exc:
+        return jsonify({"error": f"OpenAI connection failed: {exc}"}), 502
+    except APIStatusError as exc:
+        return jsonify({"error": f"OpenAI API returned status {exc.status_code}: {exc}"}), 502
     except Exception as exc:
         return jsonify({"error": f"OpenAI request failed: {exc}"}), 500
 

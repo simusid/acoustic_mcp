@@ -19,6 +19,7 @@ if str(SRC) not in sys.path:
 
 from acoustic_mcp import server as acoustic_server
 from acoustic_mcp.services import (
+    array_head,
     bin_to_freq,
     bispectrum,
     cfar_detect,
@@ -31,6 +32,7 @@ from acoustic_mcp.services import (
     db_amplitude,
     decimate,
     energy_detect,
+    envelope,
     fft,
     fftfreq,
     fir_apply,
@@ -51,12 +53,14 @@ from acoustic_mcp.services import (
     line_detect,
     lofar_spectrogram,
     log_mel_spectrogram,
+    mean,
     modulation_spectrum,
     order_track,
     overlap_add,
     partial_track,
     peak,
     peak_to_peak,
+    percentile,
     read_text,
     read_mp3,
     read_wav,
@@ -76,6 +80,7 @@ from acoustic_mcp.services import (
     time_to_sample,
     time_vector,
     tonal_track,
+    topk_rows,
     wav_sample_rate,
     welch_psd,
     harmonic_grouping,
@@ -84,6 +89,7 @@ from acoustic_mcp.services import (
     window_blackman,
     window_hamming,
     window_hann,
+    write_array_literal,
     write_text,
     write_mp3,
     write_wav,
@@ -1192,6 +1198,7 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("fft\t", output)
         self.assertIn("coherence\t", output)
         self.assertIn("instantaneous_frequency\t", output)
+        self.assertIn("envelope\t", output)
         self.assertIn("spectral_peak_pick\t", output)
         self.assertIn("partial_track\t", output)
         self.assertIn("sideband_detect\t", output)
@@ -1208,7 +1215,12 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("cfar_detect\t", output)
         self.assertIn("energy_detect\t", output)
         self.assertIn("line_detect\t", output)
+        self.assertIn("mean\t", output)
+        self.assertIn("percentile\t", output)
         self.assertIn("snr_estimate\t", output)
+        self.assertIn("array_head\t", output)
+        self.assertIn("topk_rows\t", output)
+        self.assertIn("write_array_literal\t", output)
         self.assertIn("write_text\t", output)
 
     def test_list_files_non_recursive(self) -> None:
@@ -1340,6 +1352,78 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(meta["tool"], "scalar_to_text")
         self.assertEqual(meta["format"], "text")
         self.assertEqual(meta["value"], 3.14159)
+
+    def test_write_array_literal_array_head_and_topk_rows(self) -> None:
+        literal_path = self.tmp_path / "literal.npy"
+        literal_result = write_array_literal(
+            values=[[1.0, 5.0], [2.0, 3.0], [3.0, 9.0]],
+            out_ref=to_uri(literal_path),
+            dtype="float64",
+            units="score",
+        )
+        self.assertTrue(literal_result["ok"])
+
+        literal = np.load(literal_path)
+        self.assertEqual(literal.shape, (3, 2))
+        self.assertTrue(np.allclose(literal[:, 1], np.array([5.0, 3.0, 9.0], dtype=np.float64)))
+
+        head_result = array_head(x_ref=to_uri(literal_path), rows=2, cols=2)
+        self.assertTrue(head_result["ok"])
+        self.assertEqual(head_result["shape"], [3, 2])
+        self.assertEqual(head_result["values"], [[1.0, 5.0], [2.0, 3.0]])
+        self.assertTrue(head_result["truncated_rows"])
+
+        table_path = self.tmp_path / "lines.npy"
+        table = np.array(
+            [
+                [10.0, 0.1, 12.0],
+                [20.0, 0.2, 4.0],
+                [30.0, 0.3, 18.0],
+            ],
+            dtype=np.float64,
+        )
+        np.save(table_path, table)
+        write_meta(table_path, columns=["freq_hz", "drift_hz_s", "score"], axis_time=None, units="line-table", channels=[])
+
+        top_path = self.tmp_path / "top.npy"
+        top_result = topk_rows(x_ref=to_uri(table_path), out_ref=to_uri(top_path), k=2, column=2, descending=True)
+        self.assertTrue(top_result["ok"])
+        self.assertEqual(top_result["selected_indices"], [2, 0])
+        self.assertEqual([row["score"] for row in top_result["rows"]], [18.0, 12.0])
+
+        top = np.load(top_path)
+        self.assertTrue(np.allclose(top[:, 0], np.array([30.0, 10.0], dtype=np.float64)))
+
+    def test_mean_percentile_and_envelope(self) -> None:
+        x = np.array([[1.0, 2.0, 3.0], [4.0, 6.0, 8.0]], dtype=np.float64)
+        x_path = self.tmp_path / "stats.npy"
+        np.save(x_path, x)
+
+        mean_path = self.tmp_path / "mean.npy"
+        mean_result = mean(x_ref=to_uri(x_path), out_ref=to_uri(mean_path), axis=-1, keepdims=False)
+        self.assertTrue(mean_result["ok"])
+        self.assertTrue(np.allclose(np.load(mean_path), np.array([2.0, 6.0], dtype=np.float64)))
+
+        pct_path = self.tmp_path / "pct.npy"
+        pct_result = percentile(x_ref=to_uri(x_path), out_ref=to_uri(pct_path), p=50.0, axis=-1, keepdims=False)
+        self.assertTrue(pct_result["ok"])
+        self.assertTrue(np.allclose(np.load(pct_path), np.array([2.0, 6.0], dtype=np.float64)))
+
+        fs = 400.0
+        t = np.arange(0, 1.0, 1.0 / fs, dtype=np.float64)
+        carrier = 1.0 + 0.5 * np.sin(2.0 * np.pi * 5.0 * t)
+        x_env = carrier * np.sin(2.0 * np.pi * 40.0 * t)
+        env_path = self.tmp_path / "env_in.npy"
+        np.save(env_path, x_env.astype(np.float64))
+        write_meta(env_path, fs=fs, units="normalized")
+
+        out_path = self.tmp_path / "env.npy"
+        env_result = envelope(x_ref=to_uri(env_path), out_ref=to_uri(out_path), method="hilbert", lp_cutoff=10.0)
+        self.assertTrue(env_result["ok"])
+
+        envelope_out = np.load(out_path)
+        corr = np.corrcoef(envelope_out, carrier)[0, 1]
+        self.assertGreater(float(corr), 0.95)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required for MP3 tests")
     def test_write_and_read_mp3(self) -> None:

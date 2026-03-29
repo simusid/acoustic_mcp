@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from openai import APITimeoutError
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(ROOT) not in sys.path:
@@ -17,6 +19,24 @@ import chat_app
 
 
 class ChatAppTests(unittest.TestCase):
+    def test_openai_timeout_allows_disable_and_numeric_values(self) -> None:
+        with patch.dict(chat_app.os.environ, {"OPENAI_TIMEOUT_SECONDS": "0"}, clear=False):
+            self.assertIsNone(chat_app._openai_timeout())
+
+        with patch.dict(chat_app.os.environ, {"OPENAI_TIMEOUT_SECONDS": "900"}, clear=False):
+            self.assertEqual(chat_app._openai_timeout(), 900.0)
+
+    def test_chat_route_returns_clear_timeout_error(self) -> None:
+        with patch.object(chat_app, "_get_client_and_model", return_value=(object(), "gpt-test")):
+            with patch.object(chat_app, "_chat_with_remote_mcp", side_effect=APITimeoutError(request=None)):
+                with patch.dict(chat_app.os.environ, {"OPENAI_TOOL_MODE": "mcp"}, clear=False):
+                    with chat_app.app.test_client() as client:
+                        result = client.post("/chat", json={"message": "Analyze this file"})
+
+        self.assertEqual(result.status_code, 504)
+        payload = result.get_json()
+        self.assertIn("timed out", payload["error"].lower())
+
     def test_chat_route_allows_missing_response_id(self) -> None:
         response = SimpleNamespace(output_text="Completed analysis", output=[])
 
@@ -78,7 +98,7 @@ class ChatAppTests(unittest.TestCase):
 
         self.assertIs(result, response)
         client.responses.create.assert_called_once()
-        self.assertIn("Calling MCP function: window_hann", captured.output[0])
+        self.assertTrue(any("Calling MCP function: window_hann" in line for line in captured.output))
 
     def test_chat_with_function_bridge_requests_final_synthesis_after_tool_budget(self) -> None:
         tool_only_response = SimpleNamespace(
