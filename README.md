@@ -254,8 +254,13 @@ This repository now includes a minimal Python MCP server with the following impl
 - `csd`
 - `coherence`
 - `spectral_peak_pick`
+- `cepstrum`
+- `modulation_spectrum`
 - `partial_track`
 - `sideband_detect`
+- `harmonic_grouping`
+- `inharmonic_series_fit`
+- `intermodulation_detect`
 - `fir_design`
 - `fir_apply`
 - `iir_design`

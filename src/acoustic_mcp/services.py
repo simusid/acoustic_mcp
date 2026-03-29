@@ -302,6 +302,58 @@ def _carrier_frequencies_from_ref(carrier_ref: str) -> np.ndarray:
     return np.unique(freqs[np.isfinite(freqs)])
 
 
+def _frequency_groups_from_ref(freq_ref: str, field_name: str) -> list[tuple[float | None, np.ndarray]]:
+    arr, meta = load_array(freq_ref, field_name)
+    values = np.real(np.asarray(arr))
+
+    if values.ndim == 1:
+        freqs = values.astype(np.float64, copy=False)
+        freqs = np.unique(freqs[np.isfinite(freqs)])
+        return [(None, freqs)]
+
+    if values.ndim != 2:
+        raise ToolError("E_SHAPE_MISMATCH", f"{field_name} must be 1D or 2D", {"shape": list(values.shape)})
+
+    columns = meta.get("columns")
+    if not isinstance(columns, list) or "freq_hz" not in columns:
+        if values.shape[1] == 1:
+            freqs = values[:, 0].astype(np.float64, copy=False)
+            freqs = np.unique(freqs[np.isfinite(freqs)])
+            return [(None, freqs)]
+        raise ToolError("E_REF_INVALID", f"{field_name} table must provide a freq_hz column", {"columns": columns})
+
+    freq_col = int(columns.index("freq_hz"))
+    freqs = values[:, freq_col].astype(np.float64, copy=False)
+    valid = np.isfinite(freqs)
+
+    if "time_index" in columns:
+        time_col = int(columns.index("time_index"))
+        time_values = values[:, time_col].astype(np.float64, copy=False)
+        valid &= np.isfinite(time_values)
+        groups: list[tuple[float | None, np.ndarray]] = []
+        for time_value in np.unique(time_values[valid]):
+            time_mask = valid & (time_values == time_value)
+            grouped_freqs = np.unique(freqs[time_mask])
+            if grouped_freqs.size > 0:
+                groups.append((float(time_value), grouped_freqs))
+        return groups
+
+    grouped_freqs = np.unique(freqs[valid])
+    return [(None, grouped_freqs)]
+
+
+def _resolve_band_hz_from_ref(band_ref: str, fs: float) -> tuple[float, float]:
+    band_arr, _ = load_array(band_ref, "band_ref")
+    band_values = _coerce_float_sequence("band_ref", np.asarray(band_arr).reshape(-1))
+    if len(band_values) != 2:
+        raise ToolError("E_PARAM_RANGE", "band_ref must contain exactly two frequencies [low_hz, high_hz]", {"band_ref": band_values})
+
+    low_hz, high_hz = sorted(float(v) for v in band_values)
+    if low_hz <= 0.0 or high_hz >= (fs / 2.0) or low_hz >= high_hz:
+        raise ToolError("E_PARAM_RANGE", "band_ref frequencies must satisfy 0 < low < high < fs/2", {"band_ref": band_values, "fs": fs})
+    return low_hz, high_hz
+
+
 def _pad_width_last(ndim: int, left: int, right: int) -> list[tuple[int, int]]:
     return [(0, 0)] * (ndim - 1) + [(left, right)]
 
@@ -1643,6 +1695,380 @@ def sideband_detect(
                 "carrier_ref": carrier_ref,
                 "spacing_hz": spacing_hz_v,
                 "tolerance_hz": tolerance_hz_v,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def cepstrum(*, x_ref: str, out_ref: str, axis: int = -1, mode: str = "real") -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        axis_n = _normalize_axis(axis, x.ndim)
+        mode_use = str(mode).strip().lower()
+        if mode_use not in {"real", "complex"}:
+            raise ToolError("E_PARAM_RANGE", "mode must be real|complex", {"mode": mode})
+
+        if mode_use == "real":
+            X = np.fft.rfft(x, axis=axis_n)
+            log_mag = np.log(np.maximum(np.abs(X), np.finfo(np.float64).tiny))
+            c = np.fft.irfft(log_mag, n=x.shape[axis_n], axis=axis_n)
+            c = c.astype(np.float64, copy=False)
+        else:
+            X = np.fft.fft(x, axis=axis_n)
+            phase = np.unwrap(np.angle(X), axis=axis_n)
+            log_spec = np.log(np.maximum(np.abs(X), np.finfo(np.float64).tiny)) + (1j * phase)
+            c = np.fft.ifft(log_spec, axis=axis_n)
+            c = c.astype(_complex_dtype_for_input(np.asarray(X)), copy=False)
+
+        return write_array_result(
+            array=np.asarray(c),
+            out_ref=out_ref,
+            tool="cepstrum",
+            fs=meta.get("fs"),
+            axis_time=meta.get("axis_time", -1),
+            units="quefrency_samples",
+            channels=meta.get("channels", "mono"),
+            extra_meta={"mode": mode_use},
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def modulation_spectrum(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_ref: str | None = None,
+    envelope_method: str = "hilbert",
+    nperseg: int | None = None,
+    noverlap: int | None = None,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        fs_val = _resolve_fs(fs, {})
+        method = str(envelope_method).strip().lower()
+        if method != "hilbert":
+            raise ToolError("E_PARAM_RANGE", "envelope_method must be hilbert", {"envelope_method": envelope_method})
+
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time, -1)
+
+        band_hz: list[float] | None = None
+        if band_ref is not None:
+            low_hz, high_hz = _resolve_band_hz_from_ref(band_ref, fs_val)
+            sos = spsig.butter(4, [low_hz, high_hz], btype="bandpass", fs=fs_val, output="sos")
+            x_time_last = spsig.sosfiltfilt(sos, x_time_last, axis=-1)
+            band_hz = [low_hz, high_hz]
+
+        envelope = np.abs(spsig.hilbert(x_time_last, axis=-1))
+        envelope = envelope - np.mean(envelope, axis=-1, keepdims=True)
+
+        n_samples = int(envelope.shape[-1])
+        nperseg_i = min(256, n_samples) if nperseg is None else _validate_positive_int("nperseg", nperseg, 1)
+        nperseg_i = min(nperseg_i, n_samples)
+        noverlap_i = None if noverlap is None else _validate_positive_int("noverlap", noverlap, 0)
+        if noverlap_i is not None and noverlap_i >= nperseg_i:
+            raise ToolError("E_PARAM_RANGE", "noverlap must be < nperseg", {"noverlap": noverlap_i, "nperseg": nperseg_i})
+
+        _, mod_psd = spsig.welch(
+            envelope,
+            fs=fs_val,
+            nperseg=nperseg_i,
+            noverlap=noverlap_i,
+            return_onesided=True,
+            scaling="density",
+            axis=-1,
+        )
+        return write_array_result(
+            array=np.asarray(mod_psd, dtype=np.float64),
+            out_ref=out_ref,
+            tool="modulation_spectrum",
+            fs=fs_val,
+            axis_time=None,
+            units="envelope-power/Hz",
+            channels=meta.get("channels", "mono"),
+            extra_meta={"band_hz": band_hz, "envelope_method": method, "nperseg": nperseg_i, "noverlap": noverlap_i},
+        )
+    except ValueError as exc:
+        return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid modulation_spectrum configuration", {"message": str(exc)}))
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def harmonic_grouping(
+    *,
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    tolerance_cents: float = 50.0,
+) -> dict[str, Any]:
+    try:
+        S, meta = load_array(S_ref, "S_ref")
+        fs_val = _resolve_fs(fs, {})
+        tol_cents = _validate_nonnegative_float("tolerance_cents", tolerance_cents)
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=-1)
+        mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
+        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+
+        next_group_id = 0
+        rows: list[list[float]] = []
+        for time_index in range(mag.shape[1]):
+            peaks = _frame_peak_rows(mag[:, time_index], freqs_hz, threshold_db=-20.0, max_peaks=32)
+            if len(peaks) < 2:
+                continue
+
+            peak_bins = np.asarray([p[0] for p in peaks], dtype=np.int64)
+            peak_freqs = np.asarray([p[1] for p in peaks], dtype=np.float64)
+            peak_values = np.asarray([p[2] for p in peaks], dtype=np.float64)
+            assigned = np.zeros(len(peaks), dtype=bool)
+
+            while np.count_nonzero(~assigned) >= 2:
+                best_indices: list[int] | None = None
+                best_orders: list[int] | None = None
+                best_detunes: list[float] | None = None
+                best_f0: float | None = None
+                best_score: tuple[int, float, float] | None = None
+
+                for candidate_idx in np.where(~assigned)[0].tolist():
+                    f0 = float(peak_freqs[candidate_idx])
+                    if f0 <= 0.0:
+                        continue
+                    family_indices: list[int] = []
+                    family_orders: list[int] = []
+                    family_detunes: list[float] = []
+                    for peak_idx in np.where(~assigned)[0].tolist():
+                        ratio = float(peak_freqs[peak_idx] / f0)
+                        order = max(1, int(np.rint(ratio)))
+                        target_freq = f0 * order
+                        detune_cents = 1200.0 * np.log2(max(peak_freqs[peak_idx], np.finfo(np.float64).tiny) / target_freq)
+                        if abs(detune_cents) <= tol_cents:
+                            family_indices.append(peak_idx)
+                            family_orders.append(order)
+                            family_detunes.append(float(detune_cents))
+
+                    if len(family_indices) < 2:
+                        continue
+
+                    score = (len(family_indices), float(np.sum(peak_values[family_indices])), -float(np.mean(np.abs(family_detunes))))
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        best_indices = family_indices
+                        best_orders = family_orders
+                        best_detunes = family_detunes
+                        best_f0 = f0
+
+                if best_indices is None or best_orders is None or best_detunes is None or best_f0 is None:
+                    break
+
+                order_indices = np.argsort(best_orders)
+                for local_idx in order_indices.tolist():
+                    peak_idx = best_indices[local_idx]
+                    rows.append(
+                        [
+                            float(time_index),
+                            float(next_group_id),
+                            best_f0,
+                            float(best_orders[local_idx]),
+                            float(peak_bins[peak_idx]),
+                            float(peak_freqs[peak_idx]),
+                            float(best_detunes[local_idx]),
+                            float(peak_values[peak_idx]),
+                        ]
+                    )
+                    assigned[peak_idx] = True
+                next_group_id += 1
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 8), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="harmonic_grouping",
+            fs=fs_val,
+            axis_time=None,
+            units="harmonic-group-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "time_index",
+                    "group_id",
+                    "fundamental_hz",
+                    "harmonic_order",
+                    "bin_index",
+                    "peak_freq_hz",
+                    "detune_cents",
+                    "value_linear",
+                ],
+                "source_units": meta.get("units", "normalized"),
+                "tolerance_cents": tol_cents,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        payload["group_count"] = int(next_group_id)
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def inharmonic_series_fit(
+    *,
+    peaks_ref: str,
+    out_ref: str,
+    model: str = "affine",
+    max_order: int | None = None,
+    tolerance_hz: float = 1.0,
+) -> dict[str, Any]:
+    try:
+        model_use = str(model).strip().lower()
+        if model_use != "affine":
+            raise ToolError("E_PARAM_RANGE", "model must be affine", {"model": model})
+
+        tol_hz = _validate_nonnegative_float("tolerance_hz", tolerance_hz)
+        max_order_i = None if max_order is None else _validate_positive_int("max_order", max_order, 1)
+        groups = _frequency_groups_from_ref(peaks_ref, "peaks_ref")
+
+        rows: list[list[float]] = []
+        for time_index, freqs in groups:
+            if freqs.size < 2:
+                continue
+
+            diffs = np.diff(np.sort(freqs))
+            candidate_steps = np.unique(np.round(diffs[diffs > 0], decimals=9))
+            if candidate_steps.size == 0:
+                continue
+
+            best_row: list[float] | None = None
+            best_key: tuple[int, float] | None = None
+            for step in candidate_steps.tolist():
+                if step <= 0.0:
+                    continue
+                order_est = np.rint((freqs - float(freqs[0])) / step).astype(np.int64) + 1
+                order_est = np.maximum(order_est, 1)
+                if max_order_i is not None:
+                    order_est = np.clip(order_est, 1, max_order_i)
+                if np.unique(order_est).size < 2:
+                    continue
+
+                design = np.column_stack((np.ones(order_est.shape[0], dtype=np.float64), order_est.astype(np.float64)))
+                intercept_hz, spacing_hz = np.linalg.lstsq(design, freqs.astype(np.float64), rcond=None)[0]
+                fitted = intercept_hz + (spacing_hz * order_est)
+                error_hz = freqs - fitted
+                matched_count = int(np.count_nonzero(np.abs(error_hz) <= tol_hz))
+                rmse_hz = float(np.sqrt(np.mean(error_hz**2)))
+                max_abs_error_hz = float(np.max(np.abs(error_hz)))
+                row = [
+                    -1.0 if time_index is None else float(time_index),
+                    float(intercept_hz),
+                    float(spacing_hz),
+                    float(matched_count),
+                    rmse_hz,
+                    max_abs_error_hz,
+                    float(freqs.size),
+                ]
+                key = (matched_count, -rmse_hz)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_row = row
+
+            if best_row is not None:
+                rows.append(best_row)
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 7), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="inharmonic_series_fit",
+            axis_time=None,
+            units="fit-table",
+            channels=[],
+            extra_meta={
+                "columns": ["time_index", "intercept_hz", "spacing_hz", "matched_count", "rmse_hz", "max_abs_error_hz", "n_points"],
+                "model": model_use,
+                "tolerance_hz": tol_hz,
+                "max_order": max_order_i,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def intermodulation_detect(
+    *,
+    peaks_ref: str,
+    out_ref: str,
+    max_order: int = 3,
+    tolerance_hz: float = 1.0,
+) -> dict[str, Any]:
+    try:
+        max_order_i = _validate_positive_int("max_order", max_order, 1)
+        tol_hz = _validate_nonnegative_float("tolerance_hz", tolerance_hz)
+        groups = _frequency_groups_from_ref(peaks_ref, "peaks_ref")
+
+        rows: list[list[float]] = []
+        seen: set[tuple[float, float, int, int, int, float | None, float]] = set()
+        for time_index, freqs in groups:
+            if freqs.size < 3:
+                continue
+
+            observed = np.sort(np.unique(freqs.astype(np.float64)))
+            for idx1 in range(observed.size):
+                for idx2 in range(idx1 + 1, observed.size):
+                    f1 = float(observed[idx1])
+                    f2 = float(observed[idx2])
+                    for m in range(1, max_order_i + 1):
+                        for n in range(1, max_order_i + 1):
+                            for sign_code, predicted in ((1, (m * f1) + (n * f2)), (-1, abs((m * f1) - (n * f2)))):
+                                nearest_idx = int(np.argmin(np.abs(observed - predicted)))
+                                observed_freq = float(observed[nearest_idx])
+                                error_hz = observed_freq - predicted
+                                if abs(error_hz) > tol_hz:
+                                    continue
+                                key = (
+                                    round(f1, 9),
+                                    round(f2, 9),
+                                    m,
+                                    n,
+                                    sign_code,
+                                    None if time_index is None else round(float(time_index), 9),
+                                    round(observed_freq, 9),
+                                )
+                                if key in seen:
+                                    continue
+                                seen.add(key)
+                                rows.append(
+                                    [
+                                        -1.0 if time_index is None else float(time_index),
+                                        f1,
+                                        f2,
+                                        float(m),
+                                        float(n),
+                                        float(sign_code),
+                                        float(predicted),
+                                        observed_freq,
+                                        float(error_hz),
+                                    ]
+                                )
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 9), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="intermodulation_detect",
+            axis_time=None,
+            units="intermodulation-table",
+            channels=[],
+            extra_meta={
+                "columns": ["time_index", "base1_hz", "base2_hz", "m", "n", "sign_code", "predicted_hz", "observed_hz", "error_hz"],
+                "sign_code_meaning": {"1": "sum", "-1": "difference"},
+                "max_order": max_order_i,
+                "tolerance_hz": tol_hz,
             },
         )
         payload["count"] = int(table.shape[0])

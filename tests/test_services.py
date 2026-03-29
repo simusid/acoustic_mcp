@@ -21,6 +21,7 @@ from acoustic_mcp import server as acoustic_server
 from acoustic_mcp.services import (
     bin_to_freq,
     clip,
+    cepstrum,
     coherence,
     correlate,
     csd,
@@ -44,6 +45,7 @@ from acoustic_mcp.services import (
     istft,
     list_files,
     log_mel_spectrogram,
+    modulation_spectrum,
     overlap_add,
     partial_track,
     peak,
@@ -67,6 +69,9 @@ from acoustic_mcp.services import (
     time_vector,
     wav_sample_rate,
     welch_psd,
+    harmonic_grouping,
+    inharmonic_series_fit,
+    intermodulation_detect,
     window_blackman,
     window_hamming,
     window_hann,
@@ -422,6 +427,105 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(np.allclose(sidebands[:, 2], 50.0))
         self.assertTrue(np.allclose(sidebands[:, 3], 950.0))
         self.assertTrue(np.allclose(sidebands[:, 4], 1050.0))
+
+    def test_cepstrum_highlights_fundamental_period(self) -> None:
+        fs = 8000.0
+        t = np.arange(0, 1024, dtype=np.float64) / fs
+        f0 = 200.0
+        x = (
+            np.cos(2.0 * np.pi * f0 * t)
+            + 0.5 * np.cos(2.0 * np.pi * 2.0 * f0 * t)
+            + 0.25 * np.cos(2.0 * np.pi * 3.0 * f0 * t)
+        )
+
+        x_path = self.tmp_path / "x_cepstrum.npy"
+        c_path = self.tmp_path / "cepstrum.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        result = cepstrum(x_ref=to_uri(x_path), out_ref=to_uri(c_path), mode="real")
+        self.assertTrue(result["ok"])
+
+        c = np.load(c_path)
+        peak_idx = int(np.argmax(c[5:128]) + 5)
+        self.assertAlmostEqual(peak_idx, int(round(fs / f0)), delta=2)
+
+    def test_modulation_spectrum_detects_envelope_rate(self) -> None:
+        fs = 4000.0
+        t = np.arange(0, 4096, dtype=np.float64) / fs
+        mod_hz = 12.0
+        carrier_hz = 700.0
+        x = (1.0 + 0.6 * np.sin(2.0 * np.pi * mod_hz * t)) * np.cos(2.0 * np.pi * carrier_hz * t)
+
+        x_path = self.tmp_path / "x_mod.npy"
+        mod_path = self.tmp_path / "mod.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        result = modulation_spectrum(x_ref=to_uri(x_path), out_ref=to_uri(mod_path), fs=fs, nperseg=512, noverlap=256)
+        self.assertTrue(result["ok"])
+
+        mod_spec = np.load(mod_path)
+        freqs = np.fft.rfftfreq(512, d=1.0 / fs)
+        mod_bin = int(np.argmin(np.abs(freqs - mod_hz)))
+        self.assertEqual(mod_spec.shape[-1], 257)
+        self.assertGreater(float(mod_spec[mod_bin]), float(np.median(mod_spec[1:])))
+
+    def test_harmonic_grouping_finds_single_family(self) -> None:
+        fs = 8000.0
+        n_fft = 160
+        n_bins = (n_fft // 2) + 1
+        S = np.full((n_bins, 1), 0.01, dtype=np.float64)
+        S[4, 0] = 8.0
+        S[8, 0] = 6.0
+        S[12, 0] = 4.0
+        S[16, 0] = 2.5
+
+        S_path = self.tmp_path / "S_harmonics.npy"
+        groups_path = self.tmp_path / "groups.npy"
+        np.save(S_path, S)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power")
+
+        result = harmonic_grouping(S_ref=to_uri(S_path), out_ref=to_uri(groups_path), fs=fs, tolerance_cents=25.0)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["group_count"], 1)
+
+        groups = np.load(groups_path)
+        self.assertEqual(groups.shape, (4, 8))
+        self.assertTrue(np.allclose(groups[:, 2], 200.0))
+        self.assertEqual(groups[:, 3].tolist(), [1.0, 2.0, 3.0, 4.0])
+
+    def test_inharmonic_series_fit_affine(self) -> None:
+        freqs = np.array([105.0, 205.0, 305.0, 405.0], dtype=np.float64)
+        peaks_path = self.tmp_path / "inharmonic_peaks.npy"
+        fit_path = self.tmp_path / "inharmonic_fit.npy"
+        np.save(peaks_path, freqs)
+
+        result = inharmonic_series_fit(peaks_ref=to_uri(peaks_path), out_ref=to_uri(fit_path), tolerance_hz=1.0)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 1)
+
+        fit = np.load(fit_path)
+        self.assertEqual(fit.shape, (1, 7))
+        self.assertAlmostEqual(float(fit[0, 1]), 5.0, places=5)
+        self.assertAlmostEqual(float(fit[0, 2]), 100.0, places=5)
+        self.assertEqual(int(fit[0, 3]), 4)
+
+    def test_intermodulation_detect_finds_sum_and_difference_products(self) -> None:
+        freqs = np.array([50.0, 100.0, 150.0, 250.0, 350.0], dtype=np.float64)
+        peaks_path = self.tmp_path / "intermod_peaks.npy"
+        intermod_path = self.tmp_path / "intermod.npy"
+        np.save(peaks_path, freqs)
+
+        result = intermodulation_detect(peaks_ref=to_uri(peaks_path), out_ref=to_uri(intermod_path), max_order=2, tolerance_hz=0.5)
+        self.assertTrue(result["ok"])
+        self.assertGreaterEqual(result["count"], 2)
+
+        intermod = np.load(intermod_path)
+        predicted = intermod[:, 6]
+        observed = intermod[:, 7]
+        self.assertTrue(np.any(np.isclose(predicted, 250.0) & np.isclose(observed, 250.0)))
+        self.assertTrue(np.any(np.isclose(predicted, 50.0) & np.isclose(observed, 50.0)))
 
     def test_stft_and_istft_roundtrip(self) -> None:
         fs = 16000.0
@@ -813,6 +917,11 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("spectral_peak_pick\t", output)
         self.assertIn("partial_track\t", output)
         self.assertIn("sideband_detect\t", output)
+        self.assertIn("cepstrum\t", output)
+        self.assertIn("modulation_spectrum\t", output)
+        self.assertIn("harmonic_grouping\t", output)
+        self.assertIn("inharmonic_series_fit\t", output)
+        self.assertIn("intermodulation_detect\t", output)
         self.assertIn("write_text\t", output)
 
     def test_list_files_non_recursive(self) -> None:

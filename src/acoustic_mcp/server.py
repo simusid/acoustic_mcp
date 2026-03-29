@@ -10,6 +10,7 @@ from mcp.server.fastmcp import FastMCP
 from .services import (
     bin_to_freq,
     clip,
+    cepstrum,
     coherence,
     correlate,
     csd,
@@ -33,6 +34,7 @@ from .services import (
     istft,
     list_files,
     log_mel_spectrogram,
+    modulation_spectrum,
     overlap_add,
     partial_track,
     peak,
@@ -60,6 +62,9 @@ from .services import (
     window_hamming,
     window_hann,
     write_text,
+    harmonic_grouping,
+    inharmonic_series_fit,
+    intermodulation_detect,
     write_mp3,
     write_wav,
     xcorr_normalized,
@@ -393,6 +398,86 @@ def tool_sideband_detect(
         axis_time=axis_time,
         carrier_ref=carrier_ref,
         spacing_hz=spacing_hz,
+        tolerance_hz=tolerance_hz,
+    )
+
+
+@mcp.tool(name="cepstrum")
+def tool_cepstrum(x_ref: str, out_ref: str, axis: int = -1, mode: str = "real") -> dict:
+    """Compute the real or complex cepstrum of a signal."""
+    return cepstrum(x_ref=x_ref, out_ref=out_ref, axis=axis, mode=mode)
+
+
+@mcp.tool(name="modulation_spectrum")
+def tool_modulation_spectrum(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_ref: str | None = None,
+    envelope_method: str = "hilbert",
+    nperseg: int | None = None,
+    noverlap: int | None = None,
+) -> dict:
+    """Estimate modulation spectrum from a signal envelope."""
+    return modulation_spectrum(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        band_ref=band_ref,
+        envelope_method=envelope_method,
+        nperseg=nperseg,
+        noverlap=noverlap,
+    )
+
+
+@mcp.tool(name="harmonic_grouping")
+def tool_harmonic_grouping(
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    tolerance_cents: float = 50.0,
+) -> dict:
+    """Group spectral peaks into harmonic families within each frame."""
+    return harmonic_grouping(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        fs=fs,
+        axis_freq=axis_freq,
+        tolerance_cents=tolerance_cents,
+    )
+
+
+@mcp.tool(name="inharmonic_series_fit")
+def tool_inharmonic_series_fit(
+    peaks_ref: str,
+    out_ref: str,
+    model: str = "affine",
+    max_order: int | None = None,
+    tolerance_hz: float = 1.0,
+) -> dict:
+    """Fit an affine inharmonic series model to detected peaks."""
+    return inharmonic_series_fit(
+        peaks_ref=peaks_ref,
+        out_ref=out_ref,
+        model=model,
+        max_order=max_order,
+        tolerance_hz=tolerance_hz,
+    )
+
+
+@mcp.tool(name="intermodulation_detect")
+def tool_intermodulation_detect(
+    peaks_ref: str,
+    out_ref: str,
+    max_order: int = 3,
+    tolerance_hz: float = 1.0,
+) -> dict:
+    """Detect low-order sum and difference intermodulation products."""
+    return intermodulation_detect(
+        peaks_ref=peaks_ref,
+        out_ref=out_ref,
+        max_order=max_order,
         tolerance_hz=tolerance_hz,
     )
 
