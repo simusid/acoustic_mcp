@@ -17,6 +17,14 @@ import chat_app
 
 
 class ChatAppTests(unittest.TestCase):
+    def test_mcp_tool_uses_discovered_tool_catalog(self) -> None:
+        discovered = [{"name": "wav_sample_rate"}, {"name": "lofar_spectrogram"}, {"name": "cfar_detect"}]
+
+        with patch.object(chat_app, "_list_mcp_tools", return_value=discovered):
+            tool = chat_app._mcp_tool()
+
+        self.assertEqual(tool["allowed_tools"], ["cfar_detect", "lofar_spectrogram", "wav_sample_rate"])
+
     def test_call_mcp_tool_logs_function_name(self) -> None:
         with patch.object(chat_app.anyio, "run", return_value={"ok": True}) as mock_run:
             with self.assertLogs(chat_app.app.logger.name, level="INFO") as captured:
@@ -44,13 +52,47 @@ class ChatAppTests(unittest.TestCase):
         )
         client = SimpleNamespace(responses=SimpleNamespace(create=Mock(return_value=response)))
 
-        with self.assertLogs(chat_app.app.logger.name, level="INFO") as captured:
-            result = chat_app._chat_with_remote_mcp(
-                client=client,
-                model="gpt-test",
-                input_items=[{"role": "user", "content": "Create a Hann window"}],
-            )
+        with patch.object(chat_app, "_discover_mcp_allowed_tools", return_value=["window_hann"]):
+            with self.assertLogs(chat_app.app.logger.name, level="INFO") as captured:
+                result = chat_app._chat_with_remote_mcp(
+                    client=client,
+                    model="gpt-test",
+                    input_items=[{"role": "user", "content": "Create a Hann window"}],
+                )
 
         self.assertIs(result, response)
         client.responses.create.assert_called_once()
         self.assertIn("Calling MCP function: window_hann", captured.output[0])
+
+    def test_chat_with_function_bridge_requests_final_synthesis_after_tool_budget(self) -> None:
+        tool_only_response = SimpleNamespace(
+            output=[SimpleNamespace(type="function_call", name="peak", arguments='{"x_ref":"file:///tmp/x.npy"}')],
+            output_text="",
+            id="resp_tool",
+        )
+        final_response = SimpleNamespace(
+            output=[],
+            output_text="Full analysis report",
+            id="resp_final",
+        )
+        create = Mock(side_effect=[tool_only_response, final_response])
+        client = SimpleNamespace(responses=SimpleNamespace(create=create))
+
+        with patch.object(chat_app, "_list_mcp_tools", return_value=[{"name": "peak", "inputSchema": {"type": "object"}}]):
+            with patch.object(chat_app, "_call_mcp_tool", return_value={"ok": True, "value": 1.0}):
+                response, tool_text_outputs = chat_app._chat_with_function_bridge(
+                    client=client,
+                    model="gpt-test",
+                    input_items=[{"role": "user", "content": "Analyze the file"}],
+                    max_tool_rounds=1,
+                )
+
+        self.assertIs(response, final_response)
+        self.assertEqual(tool_text_outputs, [])
+        self.assertEqual(create.call_count, 2)
+        self.assertEqual(create.call_args_list[1].kwargs, {"model": "gpt-test", "input": unittest.mock.ANY})
+
+    def test_max_tool_rounds_rejects_invalid_values(self) -> None:
+        with patch.dict(chat_app.os.environ, {"OPENAI_MAX_TOOL_ROUNDS": "0"}, clear=False):
+            with self.assertRaises(RuntimeError):
+                chat_app._max_tool_rounds()

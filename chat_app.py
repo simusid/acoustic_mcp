@@ -21,25 +21,50 @@ SYSTEM_PROMPT = (
     "You are an acoustic DSP assistant. Use the connected MCP tools whenever the user asks for "
     "signal-processing calculations or audio file operations. For file-based scalar analysis results, "
     "render the final value with scalar_to_text or write_text so the answer artifact can be reused in chat. "
-    "Explain results clearly and briefly."
+    "For multi-step analyses, continue until the requested workflow is completed or you have clearly stated "
+    "which branches could not be completed from the available data. Do not stop with only a lone scalar value "
+    "or a partial artifact path when the user asked for a full report. Explain results clearly and briefly."
 )
 
-MCP_ALLOWED_TOOLS = [
+MCP_ALLOWED_TOOLS_FALLBACK = [
     "bin_to_freq",
+    "bispectrum",
+    "cfar_detect",
+    "coherence",
     "clip",
+    "correlate",
+    "csd",
     "fftfreq",
     "db_amplitude",
     "decimate",
+    "demon_demodulate",
+    "energy_detect",
+    "fft",
     "fir_apply",
+    "fir_design",
     "frame",
     "freq_to_bin",
     "gcc_phat",
+    "harmonic_grouping",
+    "hilbert",
+    "ifft",
+    "inharmonic_series_fit",
     "iir_apply",
+    "iir_design",
     "irfft",
     "istft",
+    "instantaneous_amplitude",
+    "instantaneous_frequency",
+    "instantaneous_phase",
+    "intermodulation_detect",
+    "line_detect",
     "list_files",
+    "lofar_spectrogram",
     "log_mel_spectrogram",
+    "modulation_spectrum",
+    "order_track",
     "overlap_add",
+    "partial_track",
     "peak",
     "peak_to_peak",
     "read_text",
@@ -51,11 +76,16 @@ MCP_ALLOWED_TOOLS = [
     "rms",
     "sample_to_time",
     "scalar_to_text",
+    "sideband_detect",
+    "snr_estimate",
+    "sos_apply",
+    "spectral_peak_pick",
     "spectrogram",
     "spl",
     "stft",
     "time_to_sample",
     "time_vector",
+    "tonal_track",
     "wav_sample_rate",
     "welch_psd",
     "window_blackman",
@@ -342,7 +372,7 @@ def _mcp_tool() -> dict[str, Any]:
         "server_label": "acoustic_mcp",
         "server_url": mcp_server_url,
         "server_description": "Local acoustic signal-processing MCP server",
-        "allowed_tools": MCP_ALLOWED_TOOLS,
+        "allowed_tools": _discover_mcp_allowed_tools(mcp_server_url),
         "require_approval": "never",
     }
 
@@ -382,6 +412,27 @@ async def _list_mcp_tools_async(server_url: str) -> list[dict[str, Any]]:
 
 def _list_mcp_tools(server_url: str) -> list[dict[str, Any]]:
     return anyio.run(_list_mcp_tools_async, server_url)
+
+
+def _discover_mcp_allowed_tools(server_url: str) -> list[str]:
+    try:
+        tools = _list_mcp_tools(server_url)
+    except Exception as exc:
+        app.logger.warning(
+            "Unable to discover MCP tools from %s, falling back to static allowlist: %s",
+            server_url,
+            exc,
+        )
+        return list(MCP_ALLOWED_TOOLS_FALLBACK)
+
+    names = sorted(
+        {
+            str(tool.get("name", "")).strip()
+            for tool in tools
+            if isinstance(tool, dict) and str(tool.get("name", "")).strip()
+        }
+    )
+    return names or list(MCP_ALLOWED_TOOLS_FALLBACK)
 
 
 async def _call_mcp_tool_async(server_url: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -452,7 +503,7 @@ def _chat_with_function_bridge(
     client: OpenAI,
     model: str,
     input_items: list[dict[str, str]],
-    max_tool_rounds: int = 8,
+    max_tool_rounds: int = 24,
 ) -> tuple[Any, list[str]]:
     server_url = _mcp_server_url()
     mcp_tools = _list_mcp_tools(server_url)
@@ -527,7 +578,23 @@ def _chat_with_function_bridge(
 
     if response is None:
         raise RuntimeError("No response received from model")
+    if _response_function_calls(response) or not _extract_text(response).strip():
+        response = client.responses.create(
+            model=model,
+            input=working_input,
+        )
     return response, tool_text_outputs
+
+
+def _max_tool_rounds() -> int:
+    raw_value = os.getenv("OPENAI_MAX_TOOL_ROUNDS", "24").strip()
+    try:
+        rounds = int(raw_value)
+    except ValueError as exc:
+        raise RuntimeError("OPENAI_MAX_TOOL_ROUNDS must be an integer >= 1") from exc
+    if rounds < 1:
+        raise RuntimeError("OPENAI_MAX_TOOL_ROUNDS must be an integer >= 1")
+    return rounds
 
 
 @app.get("/")
@@ -583,7 +650,12 @@ def chat() -> Any:
             if configured_tool_mode == "auto":
                 session["resolved_tool_mode"] = "mcp"
         elif tool_mode == "function":
-            response, tool_text_outputs = _chat_with_function_bridge(client, model, input_items)
+            response, tool_text_outputs = _chat_with_function_bridge(
+                client,
+                model,
+                input_items,
+                max_tool_rounds=_max_tool_rounds(),
+            )
             if configured_tool_mode == "auto":
                 session["resolved_tool_mode"] = "function"
         else:
@@ -593,7 +665,12 @@ def chat() -> Any:
                     session["resolved_tool_mode"] = "mcp"
             except Exception as exc:
                 if _is_function_tools_only_error(exc):
-                    response, tool_text_outputs = _chat_with_function_bridge(client, model, input_items)
+                    response, tool_text_outputs = _chat_with_function_bridge(
+                        client,
+                        model,
+                        input_items,
+                        max_tool_rounds=_max_tool_rounds(),
+                    )
                     if configured_tool_mode == "auto":
                         session["resolved_tool_mode"] = "function"
                 else:
