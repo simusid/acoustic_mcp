@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import soundfile as sf
+from PIL import Image
 from scipy import signal as spsig
 
 from .errors import ToolError
@@ -94,6 +96,16 @@ def _validate_nonnegative_float(name: str, value: float) -> float:
     return value_f
 
 
+def _validate_float_dtype(name: str, value: str) -> np.dtype[np.floating[Any]]:
+    try:
+        dtype = np.dtype(value)
+    except Exception as exc:
+        raise ToolError("E_PARAM_RANGE", f"{name} must be a valid NumPy dtype", {name: value}) from exc
+    if not np.issubdtype(dtype, np.floating):
+        raise ToolError("E_DTYPE_UNSUPPORTED", f"{name} must be a floating-point dtype", {name: value})
+    return dtype
+
+
 def _coerce_float_sequence(name: str, value: Any) -> list[float]:
     if isinstance(value, np.ndarray):
         if value.ndim == 0:
@@ -172,6 +184,93 @@ def _resolve_design_cutoff(cutoff: Any, fs: float | None) -> tuple[float | list[
 
 def _uri_from_path(path: Path) -> str:
     return f"file://{path}"
+
+
+def _grayscale_image_plane(image: np.ndarray) -> np.ndarray:
+    image_arr = np.asarray(image)
+    if image_arr.ndim == 2:
+        return image_arr.astype(np.float64, copy=False)
+    if image_arr.ndim == 3 and image_arr.shape[-1] >= 3:
+        rgb = image_arr[..., :3].astype(np.float64, copy=False)
+        return (0.2989 * rgb[..., 0]) + (0.5870 * rgb[..., 1]) + (0.1140 * rgb[..., 2])
+    raise ToolError("E_SHAPE_MISMATCH", "image array must be 2D gray or 3D RGB", {"shape": list(image_arr.shape)})
+
+
+def _auto_detect_plot_bbox(image: np.ndarray) -> tuple[int, int, int, int]:
+    gray = _grayscale_image_plane(image)
+    height, width = gray.shape
+    if height < 2 or width < 2:
+        raise ToolError("E_SHAPE_MISMATCH", "image must be at least 2x2 for auto-detect", {"shape": list(gray.shape)})
+
+    border = np.concatenate((gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]))
+    background = float(np.median(border))
+    border_dev = float(np.median(np.abs(border - background)))
+    threshold = max(0.02, 4.0 * border_dev)
+    diff = np.abs(gray - background)
+
+    row_score = np.mean(diff > threshold, axis=1)
+    col_score = np.mean(diff > threshold, axis=0)
+    row_idx = np.where(row_score > 0.02)[0]
+    col_idx = np.where(col_score > 0.02)[0]
+
+    if row_idx.size == 0 or col_idx.size == 0:
+        row_std = np.std(gray, axis=1)
+        col_std = np.std(gray, axis=0)
+        row_idx = np.where(row_std > max(0.01, 2.0 * float(np.median(row_std))))[0]
+        col_idx = np.where(col_std > max(0.01, 2.0 * float(np.median(col_std))))[0]
+
+    if row_idx.size == 0 or col_idx.size == 0:
+        raise ToolError("E_INTERNAL", "auto_detect could not identify a plot region", {})
+
+    top = int(row_idx[0])
+    bottom = int(row_idx[-1] + 1)
+    left = int(col_idx[0])
+    right = int(col_idx[-1] + 1)
+    if right <= left or bottom <= top:
+        raise ToolError("E_INTERNAL", "auto_detect produced an invalid crop box", {"bbox": [left, top, right, bottom]})
+    return left, top, right, bottom
+
+
+def _colormap_lut(name: str) -> np.ndarray:
+    cmap_name = str(name).strip().lower()
+    if cmap_name == "gray":
+        values = np.linspace(0.0, 1.0, 256, dtype=np.float64)
+        return np.stack((values, values, values), axis=-1)
+    try:
+        from matplotlib import colormaps
+
+        rgba = np.asarray(colormaps[cmap_name](np.linspace(0.0, 1.0, 256, dtype=np.float64)), dtype=np.float64)
+    except Exception as exc:
+        raise ToolError("E_PARAM_RANGE", "unsupported colormap", {"colormap": name}) from exc
+    return rgba[:, :3]
+
+
+def _freq_grid_from_meta(meta: dict[str, Any], n_bins: int) -> np.ndarray:
+    freq_range = meta.get("freq_range_hz")
+    if isinstance(freq_range, list) and len(freq_range) == 2:
+        f_min = float(freq_range[0])
+        f_max = float(freq_range[1])
+        if n_bins == 1:
+            return np.asarray([f_min], dtype=np.float64)
+        return np.linspace(f_min, f_max, n_bins, dtype=np.float64)
+    fs_val = meta.get("fs")
+    if fs_val is not None:
+        return _one_sided_freq_grid(n_bins, float(fs_val))
+    return np.arange(n_bins, dtype=np.float64)
+
+
+def _time_grid_from_meta(meta: dict[str, Any], n_frames: int) -> np.ndarray:
+    time_range = meta.get("time_range_s")
+    if isinstance(time_range, list) and len(time_range) == 2:
+        t_min = float(time_range[0])
+        t_max = float(time_range[1])
+        if n_frames == 1:
+            return np.asarray([t_min], dtype=np.float64)
+        return np.linspace(t_min, t_max, n_frames, dtype=np.float64)
+    time_step = meta.get("time_step_s")
+    if time_step is not None:
+        return np.arange(n_frames, dtype=np.float64) * float(time_step)
+    return np.arange(n_frames, dtype=np.float64)
 
 
 def _normalize_table_column(column: int, n_columns: int, name: str = "column") -> int:
@@ -851,6 +950,349 @@ def scalar_to_text(
         )
         payload["text"] = text
         payload["value"] = value
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def read_image(*, in_ref: str, out_ref: str, mode: str = "gray", dtype: str = "float32") -> dict[str, Any]:
+    try:
+        in_path = ref_to_path(in_ref, "in_ref")
+        if in_path.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+            raise ToolError("E_REF_INVALID", "in_ref must end with .png, .jpg, or .jpeg", {"path": str(in_path)})
+
+        mode_use = str(mode).strip().lower()
+        if mode_use not in {"gray", "rgb"}:
+            raise ToolError("E_PARAM_RANGE", "mode must be gray|rgb", {"mode": mode})
+        dtype_use = _validate_float_dtype("dtype", dtype)
+
+        with Image.open(in_path) as img:
+            if mode_use == "gray":
+                arr = np.asarray(img.convert("L"), dtype=np.float64) / 255.0
+            else:
+                arr = np.asarray(img.convert("RGB"), dtype=np.float64) / 255.0
+
+        arr = np.asarray(arr, dtype=dtype_use)
+        return write_array_result(
+            array=arr,
+            out_ref=out_ref,
+            tool="read_image",
+            axis_time=None,
+            units="normalized_pixel",
+            channels="mono" if mode_use == "gray" else ["r", "g", "b"],
+            extra_meta={
+                "image_mode": mode_use,
+                "height_px": int(arr.shape[0]),
+                "width_px": int(arr.shape[1]),
+                "source_path": str(in_path),
+            },
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def crop_plot_region(
+    *,
+    image_ref: str,
+    out_ref: str,
+    bbox: list[int] | None = None,
+    auto_detect: bool = False,
+) -> dict[str, Any]:
+    try:
+        image, meta = load_array(image_ref, "image_ref")
+        if image.ndim not in {2, 3}:
+            raise ToolError("E_SHAPE_MISMATCH", "image_ref must be 2D gray or 3D RGB", {"shape": list(image.shape)})
+        height, width = image.shape[:2]
+
+        warnings: list[str] = []
+        if bbox is None:
+            if not auto_detect:
+                raise ToolError("E_PARAM_MISSING", "bbox is required when auto_detect is false", {})
+            left, top, right, bottom = _auto_detect_plot_bbox(image)
+        else:
+            if len(bbox) != 4:
+                raise ToolError("E_PARAM_RANGE", "bbox must contain [left, top, right, bottom]", {"bbox": bbox})
+            try:
+                left, top, right, bottom = [int(value) for value in bbox]
+            except Exception as exc:
+                raise ToolError("E_PARAM_RANGE", "bbox must contain integers", {"bbox": bbox}) from exc
+
+        left = min(max(left, 0), width)
+        right = min(max(right, 0), width)
+        top = min(max(top, 0), height)
+        bottom = min(max(bottom, 0), height)
+        if right <= left or bottom <= top:
+            raise ToolError("E_PARAM_RANGE", "bbox must define a non-empty region", {"bbox": [left, top, right, bottom]})
+        if bbox is not None and [left, top, right, bottom] != [int(v) for v in bbox]:
+            warnings.append("bbox clipped to image bounds")
+
+        cropped = np.asarray(image[top:bottom, left:right])
+        return write_array_result(
+            array=cropped,
+            out_ref=out_ref,
+            tool="crop_plot_region",
+            axis_time=None,
+            units=meta.get("units", "normalized_pixel"),
+            channels=meta.get("channels", "mono"),
+            warnings=warnings,
+            extra_meta={
+                "image_mode": meta.get("image_mode", "gray" if cropped.ndim == 2 else "rgb"),
+                "height_px": int(cropped.shape[0]),
+                "width_px": int(cropped.shape[1]),
+                "bbox": [int(left), int(top), int(right), int(bottom)],
+                "auto_detect": bool(auto_detect),
+                "source_ref": image_ref,
+            },
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def spectrogram_image_to_matrix(
+    *,
+    image_ref: str,
+    out_ref: str,
+    colormap: str = "gray",
+    invert: bool = False,
+    origin: str = "upper",
+    value_scale: str = "normalized",
+) -> dict[str, Any]:
+    try:
+        image, meta = load_array(image_ref, "image_ref")
+        if image.ndim not in {2, 3}:
+            raise ToolError("E_SHAPE_MISMATCH", "image_ref must be 2D gray or 3D RGB", {"shape": list(image.shape)})
+        origin_use = str(origin).strip().lower()
+        if origin_use not in {"upper", "lower"}:
+            raise ToolError("E_PARAM_RANGE", "origin must be upper|lower", {"origin": origin})
+        value_scale_use = str(value_scale).strip().lower()
+        if value_scale_use != "normalized":
+            raise ToolError("E_PARAM_RANGE", "value_scale must be normalized", {"value_scale": value_scale})
+        colormap_use = str(colormap).strip().lower()
+        if colormap_use not in {"gray", "viridis", "plasma", "inferno", "magma"}:
+            raise ToolError("E_PARAM_RANGE", "colormap must be gray|viridis|plasma|inferno|magma", {"colormap": colormap})
+
+        if image.ndim == 2 or colormap_use == "gray":
+            matrix = _grayscale_image_plane(image)
+        else:
+            lut = _colormap_lut(colormap_use)
+            rgb = np.asarray(image[..., :3], dtype=np.float64)
+            flat = rgb.reshape(-1, 3)
+            diff = flat[:, None, :] - lut[None, :, :]
+            indices = np.argmin(np.sum(np.square(diff), axis=2), axis=1)
+            matrix = indices.reshape(rgb.shape[:2]).astype(np.float64) / 255.0
+
+        matrix = np.clip(matrix, 0.0, 1.0)
+        if invert:
+            matrix = 1.0 - matrix
+        if origin_use == "lower":
+            matrix = matrix[::-1, :]
+
+        return write_array_result(
+            array=np.asarray(matrix, dtype=np.float64),
+            out_ref=out_ref,
+            tool="spectrogram_image_to_matrix",
+            axis_time=-1,
+            units="normalized_intensity",
+            channels=[],
+            extra_meta={
+                "axis_freq": -2,
+                "axis_time": -1,
+                "image_origin": origin_use,
+                "colormap": colormap_use,
+                "invert": bool(invert),
+                "value_scale": value_scale_use,
+                "height_px": int(matrix.shape[0]),
+                "width_px": int(matrix.shape[1]),
+                "source_ref": image_ref,
+            },
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def calibrate_spectrogram_axes(
+    *,
+    x_ref: str,
+    out_ref: str,
+    t_min: float,
+    t_max: float,
+    f_min: float,
+    f_max: float,
+    value_min: float | None = None,
+    value_max: float | None = None,
+    value_units: str | None = None,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if x.ndim < 2:
+            raise ToolError("E_SHAPE_MISMATCH", "x_ref must be at least 2D (freq x time)", {"shape": list(x.shape)})
+        t_min_v = float(t_min)
+        t_max_v = float(t_max)
+        f_min_v = float(f_min)
+        f_max_v = float(f_max)
+        if not t_max_v > t_min_v:
+            raise ToolError("E_PARAM_RANGE", "t_max must be > t_min", {"t_min": t_min_v, "t_max": t_max_v})
+        if not f_max_v > f_min_v:
+            raise ToolError("E_PARAM_RANGE", "f_max must be > f_min", {"f_min": f_min_v, "f_max": f_max_v})
+        value_range: list[float] | None = None
+        if value_min is not None or value_max is not None:
+            if value_min is None or value_max is None:
+                raise ToolError("E_PARAM_MISSING", "value_min and value_max must both be provided", {"value_min": value_min, "value_max": value_max})
+            value_min_v = float(value_min)
+            value_max_v = float(value_max)
+            if not value_max_v > value_min_v:
+                raise ToolError("E_PARAM_RANGE", "value_max must be > value_min", {"value_min": value_min_v, "value_max": value_max_v})
+            value_range = [value_min_v, value_max_v]
+
+        extra_meta = dict(meta)
+        extra_meta.update(
+            {
+                "time_range_s": [t_min_v, t_max_v],
+                "freq_range_hz": [f_min_v, f_max_v],
+                "time_step_s": (t_max_v - t_min_v) / max(x.shape[-1] - 1, 1),
+                "freq_step_hz": (f_max_v - f_min_v) / max(x.shape[-2] - 1, 1),
+                "value_range": value_range,
+                "value_units": value_units,
+            }
+        )
+        units = str(value_units) if value_units is not None else str(meta.get("units", "normalized_intensity"))
+
+        return write_array_result(
+            array=np.asarray(x),
+            out_ref=out_ref,
+            tool="calibrate_spectrogram_axes",
+            fs=meta.get("fs"),
+            axis_time=-1,
+            units=units,
+            channels=meta.get("channels", []),
+            extra_meta=extra_meta,
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def summarize_spectrogram_matrix(
+    *,
+    S_ref: str,
+    out_ref: str,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    detect_lines: bool = True,
+    detect_peaks: bool = True,
+    track_tonals: bool = True,
+    max_peaks_per_frame: int = 5,
+) -> dict[str, Any]:
+    try:
+        S, meta = load_array(S_ref, "S_ref")
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
+        mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
+        freqs_hz = _freq_grid_from_meta(meta, mag.shape[0])
+        times_s = _time_grid_from_meta(meta, mag.shape[1])
+        max_peaks_i = _validate_positive_int("max_peaks_per_frame", max_peaks_per_frame, 1)
+
+        avg_spectrum = np.mean(mag, axis=1)
+        dominant_idx = int(np.argmax(avg_spectrum))
+        dominant_freq_hz = float(freqs_hz[dominant_idx])
+        spectral_centroid_hz = float(np.sum(freqs_hz * avg_spectrum) / max(np.sum(avg_spectrum), np.finfo(np.float64).tiny))
+
+        peak_count = 0
+        strongest_peaks: list[tuple[float, float]] = []
+        if detect_peaks:
+            candidate_rows: list[tuple[float, float]] = []
+            for time_index in range(mag.shape[1]):
+                for _bin_index, freq_hz, value_linear, _level_db in _frame_peak_rows(
+                    mag[:, time_index],
+                    freqs_hz,
+                    threshold_db=-18.0,
+                    max_peaks=max_peaks_i,
+                ):
+                    candidate_rows.append((float(freq_hz), float(value_linear)))
+            peak_count = len(candidate_rows)
+            strongest_peaks = sorted(candidate_rows, key=lambda item: item[1], reverse=True)[: min(5, len(candidate_rows))]
+
+        persistent_lines: list[tuple[float, float, float]] = []
+        if detect_lines and mag.shape[1] > 0:
+            frame_max = np.maximum(np.max(mag, axis=0, keepdims=True), np.finfo(np.float64).tiny)
+            rel = 20.0 * np.log10(np.maximum(mag, np.finfo(np.float64).tiny) / frame_max)
+            persistence = np.mean(rel >= -12.0, axis=1)
+            active_bins = persistence >= 0.6
+            idx = 0
+            while idx < active_bins.size:
+                if not active_bins[idx]:
+                    idx += 1
+                    continue
+                start = idx
+                while idx < active_bins.size and active_bins[idx]:
+                    idx += 1
+                end = idx - 1
+                center = float(np.mean(freqs_hz[start : end + 1]))
+                width = float(freqs_hz[end] - freqs_hz[start]) if end > start else 0.0
+                score = float(np.mean(persistence[start : end + 1]))
+                persistent_lines.append((center, width, score))
+
+        tonal_tracks = 0
+        if track_tonals and mag.shape[1] > 1:
+            freq_step = abs(freqs_hz[1] - freqs_hz[0]) if freqs_hz.size > 1 else 1.0
+            contours = _linked_spectral_contours(
+                mag,
+                freqs_hz,
+                threshold_db=-18.0,
+                max_peaks=max_peaks_i,
+                max_bin_step=max(1, int(np.ceil(50.0 / max(freq_step, np.finfo(np.float64).tiny)))),
+                max_gap_frames=1,
+            )
+            tonal_tracks = sum(1 for contour in contours if len(contour) >= 3)
+
+        lines: list[str] = [
+            "# Spectrogram Matrix Summary",
+            "",
+            "## Overview",
+            f"- Shape: {list(S_ft.shape)}",
+            f"- Dominant frequency: {dominant_freq_hz:.2f} Hz",
+            f"- Spectral centroid: {spectral_centroid_hz:.2f} Hz",
+            f"- Time span: {float(times_s[0]):.3f} to {float(times_s[-1]):.3f}" if times_s.size else "- Time span: unavailable",
+            f"- Frequency span: {float(freqs_hz[0]):.2f} to {float(freqs_hz[-1]):.2f} Hz" if freqs_hz.size else "- Frequency span: unavailable",
+            "",
+            "## Structure",
+            f"- Peak detections considered: {peak_count}" if detect_peaks else "- Peak detections skipped",
+            f"- Persistent line candidates: {len(persistent_lines)}" if detect_lines else "- Persistent line analysis skipped",
+            f"- Tonal track candidates: {tonal_tracks}" if track_tonals else "- Tonal track analysis skipped",
+        ]
+        if strongest_peaks:
+            lines.append("")
+            lines.append("## Strongest Peaks")
+            for freq_hz, value in strongest_peaks:
+                lines.append(f"- {freq_hz:.2f} Hz (value {value:.4g})")
+        if persistent_lines:
+            lines.append("")
+            lines.append("## Persistent Line Candidates")
+            for center_hz, width_hz, score in persistent_lines[:5]:
+                lines.append(f"- Center {center_hz:.2f} Hz, width {width_hz:.2f} Hz, persistence {score:.2f}")
+        lines.extend(
+            [
+                "",
+                "## Caveat",
+                "- This is a convenience summary of a spectrogram-like matrix; interpretations are limited by calibration, dynamic range, and whether the matrix came from original numeric data or a rendered image.",
+            ]
+        )
+
+        payload = write_text_result(
+            text="\n".join(lines) + "\n",
+            out_ref=out_ref,
+            tool="summarize_spectrogram_matrix",
+            extra_meta={
+                "peak_count": peak_count,
+                "persistent_line_count": int(len(persistent_lines)),
+                "tonal_track_count": int(tonal_tracks),
+                "detect_lines": bool(detect_lines),
+                "detect_peaks": bool(detect_peaks),
+                "track_tonals": bool(track_tonals),
+                "source_ref": S_ref,
+            },
+        )
+        payload["peak_count"] = peak_count
+        payload["persistent_line_count"] = int(len(persistent_lines))
+        payload["tonal_track_count"] = int(tonal_tracks)
         return payload
     except Exception as exc:
         return safe_error_payload(exc)
@@ -5076,6 +5518,203 @@ def gcc_phat(
             payload["tau_seconds"] = np.asarray(tau_seconds, dtype=np.float64).tolist()
             payload["peak_index"] = np.asarray(peak_index, dtype=np.int64).tolist()
         return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def tdoa_from_gcc(*, gcc_ref: str, out_ref: str, fs: float) -> dict[str, Any]:
+    try:
+        gcc, meta = load_array(gcc_ref, "gcc_ref")
+        fs_val = _resolve_fs(fs, meta)
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_n = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, gcc.ndim)
+        abs_gcc = np.abs(np.asarray(gcc, dtype=np.float64))
+        peak_index = np.argmax(abs_gcc, axis=axis_n)
+        zero_index = gcc.shape[axis_n] // 2
+        shift_samples = peak_index.astype(np.int64) - zero_index
+        tau_seconds = shift_samples.astype(np.float64) / fs_val
+
+        payload = write_array_result(
+            array=np.asarray(tau_seconds, dtype=np.float64),
+            out_ref=out_ref,
+            tool="tdoa_from_gcc",
+            fs=fs_val,
+            axis_time=None,
+            units="seconds",
+            channels=[],
+            extra_meta={"source_ref": gcc_ref, "zero_index": int(zero_index)},
+        )
+        if np.ndim(tau_seconds) == 0:
+            payload["peak_index"] = int(peak_index)
+            payload["shift_samples"] = int(shift_samples)
+            payload["tau_seconds"] = float(tau_seconds)
+        else:
+            payload["peak_index"] = np.asarray(peak_index, dtype=np.int64).tolist()
+            payload["shift_samples"] = np.asarray(shift_samples, dtype=np.int64).tolist()
+            payload["tau_seconds"] = np.asarray(tau_seconds, dtype=np.float64).tolist()
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def covariance_matrix(*, x_ref: str, out_ref: str, axis_time: int = -1, normalize: bool = False) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        axis_n = _normalize_axis(axis_time, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x), axis_n, -1)
+        x_rows = x_time_last.reshape(-1, x_time_last.shape[-1])
+        if x_rows.shape[-1] < 1:
+            raise ToolError("E_SHAPE_MISMATCH", "time axis must have at least one sample", {"shape": list(x.shape)})
+
+        cov = (x_rows @ np.conjugate(x_rows.T)) / float(x_rows.shape[-1])
+        if normalize:
+            diag = np.maximum(np.real(np.diag(cov)), np.finfo(np.float64).tiny)
+            scale = np.sqrt(diag[:, None] * diag[None, :])
+            cov = cov / scale
+
+        channels_meta = meta.get("channels")
+        if isinstance(channels_meta, list) and len(channels_meta) == x_rows.shape[0]:
+            channel_labels = [str(label) for label in channels_meta]
+        else:
+            channel_labels = [f"ch{i}" for i in range(x_rows.shape[0])]
+
+        return write_array_result(
+            array=np.asarray(cov),
+            out_ref=out_ref,
+            tool="covariance_matrix",
+            fs=meta.get("fs"),
+            axis_time=None,
+            units="normalized-covariance" if normalize else "covariance",
+            channels=channel_labels,
+            extra_meta={
+                "normalize": bool(normalize),
+                "source_shape": list(x.shape),
+                "channel_count": int(x_rows.shape[0]),
+                "time_axis": int(axis_n),
+            },
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def cross_spectral_matrix(
+    *,
+    X_ref: str,
+    out_ref: str,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    average: bool = True,
+) -> dict[str, Any]:
+    try:
+        X, meta = load_array(X_ref, "X_ref")
+        if not np.iscomplexobj(X):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "cross_spectral_matrix input must be complex-valued", {"dtype": str(X.dtype)})
+        if X.ndim < 2:
+            raise ToolError("E_SHAPE_MISMATCH", "X_ref must have frequency and time dimensions", {"shape": list(X.shape)})
+
+        axis_freq_n = _normalize_axis(axis_freq, X.ndim)
+        axis_time_n = _normalize_axis(axis_time, X.ndim)
+        if axis_freq_n == axis_time_n:
+            raise ToolError("E_AXIS_INVALID", "axis_freq and axis_time must be different", {"axis_freq": axis_freq, "axis_time": axis_time})
+
+        other_axes = [idx for idx in range(X.ndim) if idx not in {axis_freq_n, axis_time_n}]
+        order = other_axes + [axis_freq_n, axis_time_n]
+        X_work = np.moveaxis(X, order, list(range(len(order))))
+        n_channels = int(np.prod([X.shape[idx] for idx in other_axes], dtype=np.int64)) if other_axes else 1
+        X_cft = np.asarray(X_work, dtype=np.complex128).reshape(n_channels, X.shape[axis_freq_n], X.shape[axis_time_n])
+
+        if average:
+            csm = np.einsum("cft,dft->fcd", X_cft, np.conjugate(X_cft), optimize=True) / max(X_cft.shape[-1], 1)
+            axis_time_out = None
+        else:
+            csm = np.einsum("cft,dft->ftcd", X_cft, np.conjugate(X_cft), optimize=True)
+            axis_time_out = 1
+
+        channels_meta = meta.get("channels")
+        if isinstance(channels_meta, list) and len(channels_meta) == n_channels:
+            channel_labels = [str(label) for label in channels_meta]
+        else:
+            channel_labels = [f"ch{i}" for i in range(n_channels)]
+
+        return write_array_result(
+            array=np.asarray(csm, dtype=np.complex128),
+            out_ref=out_ref,
+            tool="cross_spectral_matrix",
+            fs=meta.get("fs"),
+            axis_time=axis_time_out,
+            units="cross-spectrum",
+            channels=channel_labels,
+            extra_meta={
+                "average": bool(average),
+                "channel_count": n_channels,
+                "axis_freq": 0 if average else 0,
+                "source_shape": list(X.shape),
+            },
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def steering_vector(
+    *,
+    out_ref: str,
+    geometry_ref: str,
+    fs: float,
+    azimuth_deg: float,
+    elevation_deg: float | None = None,
+    sound_speed: float = 1500.0,
+) -> dict[str, Any]:
+    try:
+        geometry, meta = load_array(geometry_ref, "geometry_ref")
+        fs_val = _resolve_fs(fs, {})
+        sound_speed_v = float(sound_speed)
+        if sound_speed_v <= 0.0:
+            raise ToolError("E_PARAM_RANGE", "sound_speed must be > 0", {"sound_speed": sound_speed})
+
+        geom = np.asarray(geometry, dtype=np.float64)
+        if geom.ndim == 1:
+            geom = geom.reshape(-1, 1)
+        if geom.ndim != 2:
+            raise ToolError("E_SHAPE_MISMATCH", "geometry_ref must be 1D or 2D", {"shape": list(geom.shape)})
+        if geom.shape[1] == 1:
+            geom3 = np.column_stack((geom[:, 0], np.zeros(geom.shape[0]), np.zeros(geom.shape[0])))
+        elif geom.shape[1] == 2:
+            geom3 = np.column_stack((geom, np.zeros(geom.shape[0])))
+        elif geom.shape[1] == 3:
+            geom3 = geom
+        else:
+            raise ToolError("E_SHAPE_MISMATCH", "geometry_ref must have 1, 2, or 3 columns", {"shape": list(geom.shape)})
+
+        az = math.radians(float(azimuth_deg))
+        el = 0.0 if elevation_deg is None else math.radians(float(elevation_deg))
+        unit = np.asarray(
+            [
+                math.cos(el) * math.cos(az),
+                math.cos(el) * math.sin(az),
+                math.sin(el),
+            ],
+            dtype=np.float64,
+        )
+        delay_s = -(geom3 @ unit) / sound_speed_v
+        delay_s = delay_s - delay_s[0]
+        delay_samples = delay_s * fs_val
+
+        return write_array_result(
+            array=np.asarray(delay_samples, dtype=np.float64),
+            out_ref=out_ref,
+            tool="steering_vector",
+            fs=fs_val,
+            axis_time=None,
+            units="samples",
+            channels=meta.get("channels", [f"ch{i}" for i in range(delay_samples.shape[0])]),
+            extra_meta={
+                "azimuth_deg": float(azimuth_deg),
+                "elevation_deg": None if elevation_deg is None else float(elevation_deg),
+                "sound_speed": sound_speed_v,
+                "delay_seconds": delay_s.tolist(),
+                "geometry_shape": list(geometry.shape),
+            },
+        )
     except Exception as exc:
         return safe_error_payload(exc)
 

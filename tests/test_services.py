@@ -10,6 +10,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 from scipy import signal as spsig
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,7 @@ from acoustic_mcp.services import (
     bin_to_freq,
     bispectrum,
     cfar_detect,
+    calibrate_spectrogram_axes,
     chorus_detect,
     clip,
     demon_demodulate,
@@ -32,6 +34,9 @@ from acoustic_mcp.services import (
     click_detect,
     coherence,
     correlate,
+    covariance_matrix,
+    crop_plot_region,
+    cross_spectral_matrix,
     csd,
     db_amplitude,
     decimate,
@@ -66,6 +71,7 @@ from acoustic_mcp.services import (
     peak,
     peak_to_peak,
     percentile,
+    read_image,
     read_text,
     read_mp3,
     read_wav,
@@ -79,9 +85,13 @@ from acoustic_mcp.services import (
     snr_estimate,
     spl,
     spectral_peak_pick,
+    spectrogram_image_to_matrix,
     spectrogram,
     sos_apply,
     stft,
+    steering_vector,
+    summarize_spectrogram_matrix,
+    tdoa_from_gcc,
     transient_call_segment,
     time_to_sample,
     time_vector,
@@ -309,6 +319,164 @@ class ServiceTests(unittest.TestCase):
         psd = np.load(psd_path)
         self.assertEqual(psd.shape[-1], 129)
         self.assertTrue(np.all(psd >= 0))
+
+    def test_read_image_crop_convert_calibrate_and_summarize(self) -> None:
+        image_arr = np.ones((40, 60), dtype=np.uint8) * 255
+        image_arr[8:32, 12:48] = 220
+        image_arr[14:16, 16:44] = 20
+        image_arr[24:26, 18:40] = 30
+
+        image_path = self.tmp_path / "spec.png"
+        Image.fromarray(image_arr, mode="L").save(image_path)
+
+        image_ref_path = self.tmp_path / "image.npy"
+        crop_ref_path = self.tmp_path / "crop.npy"
+        matrix_ref_path = self.tmp_path / "matrix.npy"
+        cal_ref_path = self.tmp_path / "matrix_cal.npy"
+        summary_path = self.tmp_path / "summary.md"
+
+        read_result = read_image(in_ref=to_uri(image_path), out_ref=to_uri(image_ref_path), mode="gray", dtype="float32")
+        self.assertTrue(read_result["ok"])
+        image = np.load(image_ref_path)
+        self.assertEqual(image.shape, (40, 60))
+        self.assertEqual(image.dtype, np.float32)
+
+        crop_result = crop_plot_region(image_ref=to_uri(image_ref_path), out_ref=to_uri(crop_ref_path), auto_detect=True)
+        self.assertTrue(crop_result["ok"])
+        crop = np.load(crop_ref_path)
+        self.assertLess(crop.shape[0], image.shape[0])
+        self.assertLess(crop.shape[1], image.shape[1])
+
+        matrix_result = spectrogram_image_to_matrix(
+            image_ref=to_uri(crop_ref_path),
+            out_ref=to_uri(matrix_ref_path),
+            colormap="gray",
+            invert=True,
+            origin="upper",
+        )
+        self.assertTrue(matrix_result["ok"])
+        matrix = np.load(matrix_ref_path)
+        self.assertEqual(matrix.ndim, 2)
+        self.assertGreater(float(np.max(matrix)), 0.8)
+
+        cal_result = calibrate_spectrogram_axes(
+            x_ref=to_uri(matrix_ref_path),
+            out_ref=to_uri(cal_ref_path),
+            t_min=0.0,
+            t_max=12.0,
+            f_min=0.0,
+            f_max=1200.0,
+            value_min=-90.0,
+            value_max=0.0,
+            value_units="dB",
+        )
+        self.assertTrue(cal_result["ok"])
+        cal_meta = json.loads(Path(str(cal_ref_path) + ".meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(cal_meta["time_range_s"], [0.0, 12.0])
+        self.assertEqual(cal_meta["freq_range_hz"], [0.0, 1200.0])
+
+        summary_result = summarize_spectrogram_matrix(
+            S_ref=to_uri(cal_ref_path),
+            out_ref=to_uri(summary_path),
+            detect_lines=True,
+            detect_peaks=True,
+            track_tonals=True,
+            max_peaks_per_frame=4,
+        )
+        self.assertTrue(summary_result["ok"])
+        summary_text = summary_path.read_text(encoding="utf-8")
+        self.assertIn("Spectrogram Matrix Summary", summary_text)
+        self.assertIn("Persistent line candidates", summary_text)
+
+    def test_tdoa_from_gcc_matches_gcc_phat_peak(self) -> None:
+        fs = 8000.0
+        delay_samples = 4
+        x = np.zeros(256, dtype=np.float64)
+        y = np.zeros(256, dtype=np.float64)
+        x[50] = 1.0
+        y[50 + delay_samples] = 1.0
+
+        x_path = self.tmp_path / "x_tdoa.npy"
+        y_path = self.tmp_path / "y_tdoa.npy"
+        gcc_path = self.tmp_path / "gcc_tdoa.npy"
+        tdoa_path = self.tmp_path / "tdoa.npy"
+        np.save(x_path, x)
+        np.save(y_path, y)
+
+        gcc_result = gcc_phat(x_ref=to_uri(x_path), y_ref=to_uri(y_path), out_ref=to_uri(gcc_path), fs=fs, interp=1)
+        self.assertTrue(gcc_result["ok"])
+
+        tdoa_result = tdoa_from_gcc(gcc_ref=to_uri(gcc_path), out_ref=to_uri(tdoa_path), fs=fs)
+        self.assertTrue(tdoa_result["ok"])
+        self.assertAlmostEqual(abs(float(np.load(tdoa_path))), delay_samples / fs, places=8)
+
+    def test_covariance_matrix_and_cross_spectral_matrix(self) -> None:
+        fs = 4096.0
+        t = np.arange(0, 4096, dtype=np.float64) / fs
+        x0 = np.sin(2.0 * np.pi * 256.0 * t)
+        x1 = 0.5 * np.sin(2.0 * np.pi * 256.0 * t + 0.3)
+        x = np.stack((x0, x1), axis=0)
+
+        x_path = self.tmp_path / "x_cov.npy"
+        cov_path = self.tmp_path / "cov.npy"
+        cov_norm_path = self.tmp_path / "cov_norm.npy"
+        X_path = self.tmp_path / "X_stft.npy"
+        csm_path = self.tmp_path / "csm.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs, axis_time=-1, channels=["h0", "h1"])
+
+        cov_result = covariance_matrix(x_ref=to_uri(x_path), out_ref=to_uri(cov_path), axis_time=-1, normalize=False)
+        cov_norm_result = covariance_matrix(x_ref=to_uri(x_path), out_ref=to_uri(cov_norm_path), axis_time=-1, normalize=True)
+        self.assertTrue(cov_result["ok"])
+        self.assertTrue(cov_norm_result["ok"])
+        cov = np.load(cov_path)
+        cov_norm = np.load(cov_norm_path)
+        self.assertEqual(cov.shape, (2, 2))
+        self.assertTrue(np.allclose(cov, cov.T.conj()))
+        self.assertTrue(np.allclose(np.diag(cov_norm), np.ones(2), atol=1e-6))
+
+        stft_result = stft(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(X_path),
+            fs=fs,
+            frame_len=256,
+            hop_len=128,
+            n_fft=256,
+            window="hann",
+            center=True,
+            pad_mode="reflect",
+        )
+        self.assertTrue(stft_result["ok"])
+
+        csm_result = cross_spectral_matrix(
+            X_ref=to_uri(X_path),
+            out_ref=to_uri(csm_path),
+            axis_freq=-2,
+            axis_time=-1,
+            average=True,
+        )
+        self.assertTrue(csm_result["ok"])
+        csm = np.load(csm_path)
+        self.assertEqual(csm.shape[1:], (2, 2))
+        self.assertTrue(np.allclose(csm[:, 0, 1], np.conj(csm[:, 1, 0])))
+
+    def test_steering_vector_returns_delay_samples(self) -> None:
+        geometry = np.array([0.0, 2.0, 4.0], dtype=np.float64)
+        geometry_path = self.tmp_path / "geometry.npy"
+        steer_path = self.tmp_path / "steer.npy"
+        np.save(geometry_path, geometry)
+
+        result = steering_vector(
+            out_ref=to_uri(steer_path),
+            geometry_ref=to_uri(geometry_path),
+            fs=10.0,
+            azimuth_deg=0.0,
+            elevation_deg=None,
+            sound_speed=2.0,
+        )
+        self.assertTrue(result["ok"])
+        delays = np.load(steer_path)
+        self.assertTrue(np.allclose(delays, np.array([0.0, -10.0, -20.0], dtype=np.float64)))
 
     def test_csd_and_coherence(self) -> None:
         fs = 4096.0
@@ -1486,6 +1654,15 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("chorus_detect\t", output)
         self.assertIn("biologic_periodicity\t", output)
         self.assertIn("bioacoustic_class_summary\t", output)
+        self.assertIn("read_image\t", output)
+        self.assertIn("crop_plot_region\t", output)
+        self.assertIn("spectrogram_image_to_matrix\t", output)
+        self.assertIn("calibrate_spectrogram_axes\t", output)
+        self.assertIn("summarize_spectrogram_matrix\t", output)
+        self.assertIn("tdoa_from_gcc\t", output)
+        self.assertIn("covariance_matrix\t", output)
+        self.assertIn("cross_spectral_matrix\t", output)
+        self.assertIn("steering_vector\t", output)
         self.assertIn("harmonic_grouping\t", output)
         self.assertIn("inharmonic_series_fit\t", output)
         self.assertIn("intermodulation_detect\t", output)

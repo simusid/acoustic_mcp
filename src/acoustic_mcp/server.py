@@ -14,12 +14,16 @@ from .services import (
     bin_to_freq,
     bispectrum,
     cfar_detect,
+    calibrate_spectrogram_axes,
     chorus_detect,
     clip,
     cepstrum,
     click_detect,
     coherence,
     correlate,
+    covariance_matrix,
+    crop_plot_region,
+    cross_spectral_matrix,
     csd,
     db_amplitude,
     decimate,
@@ -77,8 +81,13 @@ from .services import (
     tonal_track,
     topk_rows,
     pulse_train_detect,
+    read_image,
     wav_sample_rate,
     welch_psd,
+    steering_vector,
+    summarize_spectrogram_matrix,
+    spectrogram_image_to_matrix,
+    tdoa_from_gcc,
     whistle_track,
     window_blackman,
     window_hamming,
@@ -274,6 +283,93 @@ def tool_istft(
         window=window,
         center=center,
         length=length,
+    )
+
+
+@mcp.tool(name="read_image")
+def tool_read_image(in_ref: str, out_ref: str, mode: str = "gray", dtype: str = "float32") -> dict:
+    """Read a PNG/JPG image into a numeric array reference."""
+    return read_image(in_ref=in_ref, out_ref=out_ref, mode=mode, dtype=dtype)
+
+
+@mcp.tool(name="crop_plot_region")
+def tool_crop_plot_region(
+    image_ref: str,
+    out_ref: str,
+    bbox: list[int] | None = None,
+    auto_detect: bool = False,
+) -> dict:
+    """Crop a rendered plot image down to the plotted heatmap region."""
+    return crop_plot_region(image_ref=image_ref, out_ref=out_ref, bbox=bbox, auto_detect=auto_detect)
+
+
+@mcp.tool(name="spectrogram_image_to_matrix")
+def tool_spectrogram_image_to_matrix(
+    image_ref: str,
+    out_ref: str,
+    colormap: str = "gray",
+    invert: bool = False,
+    origin: str = "upper",
+    value_scale: str = "normalized",
+) -> dict:
+    """Convert a rendered spectrogram image into a normalized 2D matrix."""
+    return spectrogram_image_to_matrix(
+        image_ref=image_ref,
+        out_ref=out_ref,
+        colormap=colormap,
+        invert=invert,
+        origin=origin,
+        value_scale=value_scale,
+    )
+
+
+@mcp.tool(name="calibrate_spectrogram_axes")
+def tool_calibrate_spectrogram_axes(
+    x_ref: str,
+    out_ref: str,
+    t_min: float,
+    t_max: float,
+    f_min: float,
+    f_max: float,
+    value_min: float | None = None,
+    value_max: float | None = None,
+    value_units: str | None = None,
+) -> dict:
+    """Attach explicit time/frequency/value calibration metadata to a spectrogram matrix."""
+    return calibrate_spectrogram_axes(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        t_min=t_min,
+        t_max=t_max,
+        f_min=f_min,
+        f_max=f_max,
+        value_min=value_min,
+        value_max=value_max,
+        value_units=value_units,
+    )
+
+
+@mcp.tool(name="summarize_spectrogram_matrix")
+def tool_summarize_spectrogram_matrix(
+    S_ref: str,
+    out_ref: str,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    detect_lines: bool = True,
+    detect_peaks: bool = True,
+    track_tonals: bool = True,
+    max_peaks_per_frame: int = 5,
+) -> dict:
+    """Write a short text summary of a spectrogram-like matrix."""
+    return summarize_spectrogram_matrix(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        axis_freq=axis_freq,
+        axis_time=axis_time,
+        detect_lines=detect_lines,
+        detect_peaks=detect_peaks,
+        track_tonals=track_tonals,
+        max_peaks_per_frame=max_peaks_per_frame,
     )
 
 
@@ -1107,6 +1203,50 @@ def tool_gcc_phat(
 ) -> dict:
     """Estimate delay using generalized cross-correlation with PHAT weighting."""
     return gcc_phat(x_ref=x_ref, y_ref=y_ref, out_ref=out_ref, fs=fs, max_tau=max_tau, interp=interp)
+
+
+@mcp.tool(name="tdoa_from_gcc")
+def tool_tdoa_from_gcc(gcc_ref: str, out_ref: str, fs: float) -> dict:
+    """Estimate time delay of arrival from a GCC-PHAT correlation sequence."""
+    return tdoa_from_gcc(gcc_ref=gcc_ref, out_ref=out_ref, fs=fs)
+
+
+@mcp.tool(name="covariance_matrix")
+def tool_covariance_matrix(x_ref: str, out_ref: str, axis_time: int = -1, normalize: bool = False) -> dict:
+    """Compute a channel covariance matrix by averaging over time."""
+    return covariance_matrix(x_ref=x_ref, out_ref=out_ref, axis_time=axis_time, normalize=normalize)
+
+
+@mcp.tool(name="cross_spectral_matrix")
+def tool_cross_spectral_matrix(
+    X_ref: str,
+    out_ref: str,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    average: bool = True,
+) -> dict:
+    """Compute a frequency-wise cross-spectral matrix from a multichannel STFT."""
+    return cross_spectral_matrix(X_ref=X_ref, out_ref=out_ref, axis_freq=axis_freq, axis_time=axis_time, average=average)
+
+
+@mcp.tool(name="steering_vector")
+def tool_steering_vector(
+    out_ref: str,
+    geometry_ref: str,
+    fs: float,
+    azimuth_deg: float,
+    elevation_deg: float | None = None,
+    sound_speed: float = 1500.0,
+) -> dict:
+    """Compute wideband per-sensor steering delays for a plane-wave arrival."""
+    return steering_vector(
+        out_ref=out_ref,
+        geometry_ref=geometry_ref,
+        fs=fs,
+        azimuth_deg=azimuth_deg,
+        elevation_deg=elevation_deg,
+        sound_speed=sound_speed,
+    )
 
 
 @mcp.tool(name="wav_sample_rate")
