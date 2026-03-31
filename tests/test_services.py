@@ -20,12 +20,16 @@ if str(SRC) not in sys.path:
 from acoustic_mcp import server as acoustic_server
 from acoustic_mcp.services import (
     array_head,
+    bioacoustic_class_summary,
+    biologic_periodicity,
     bin_to_freq,
     bispectrum,
     cfar_detect,
+    chorus_detect,
     clip,
     demon_demodulate,
     cepstrum,
+    click_detect,
     coherence,
     correlate,
     csd,
@@ -53,6 +57,7 @@ from acoustic_mcp.services import (
     line_detect,
     lofar_spectrogram,
     log_mel_spectrogram,
+    fm_sweep_detect,
     mean,
     modulation_spectrum,
     order_track,
@@ -77,12 +82,15 @@ from acoustic_mcp.services import (
     spectrogram,
     sos_apply,
     stft,
+    transient_call_segment,
     time_to_sample,
     time_vector,
     tonal_track,
     topk_rows,
+    pulse_train_detect,
     wav_sample_rate,
     welch_psd,
+    whistle_track,
     harmonic_grouping,
     inharmonic_series_fit,
     intermodulation_detect,
@@ -540,6 +548,272 @@ class ServiceTests(unittest.TestCase):
         envelope = np.load(demon_path)
         corr = np.corrcoef(envelope[256:-256], expected[256:-256])[0, 1]
         self.assertGreater(float(corr), 0.95)
+
+    def test_click_detect_and_pulse_train_detect(self) -> None:
+        fs = 4000.0
+        n = 4096
+        x = np.zeros(n, dtype=np.float64)
+        click_shape = np.array([0.0, 0.6, 1.0, 0.6, 0.0], dtype=np.float64)
+        for center in [400, 1200, 2000, 2800]:
+            start = center - 2
+            x[start : start + click_shape.size] += click_shape
+
+        x_path = self.tmp_path / "x_clicks.npy"
+        clicks_path = self.tmp_path / "clicks.npy"
+        trains_path = self.tmp_path / "trains.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        click_result = click_detect(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(clicks_path),
+            fs=fs,
+            threshold_db=6.0,
+            min_width_ms=0.2,
+            max_width_ms=3.0,
+            refractory_ms=50.0,
+        )
+        self.assertTrue(click_result["ok"])
+        self.assertEqual(click_result["count"], 4)
+
+        click_table = np.load(clicks_path)
+        self.assertEqual(click_table.shape, (4, 13))
+        self.assertTrue(np.allclose(click_table[:, 7], np.array([0.1, 0.3, 0.5, 0.7]), atol=0.002))
+
+        train_result = pulse_train_detect(
+            events_ref=to_uri(clicks_path),
+            out_ref=to_uri(trains_path),
+            min_count=4,
+            period_range_s=[0.18, 0.22],
+            jitter_tol=0.1,
+        )
+        self.assertTrue(train_result["ok"])
+        self.assertEqual(train_result["count"], 1)
+
+        trains = np.load(trains_path)
+        self.assertEqual(trains.shape, (1, 8))
+        self.assertAlmostEqual(float(trains[0, 5]), 0.2, places=3)
+
+    def test_whistle_track_and_fm_sweep_detect(self) -> None:
+        fs = 8000.0
+        n_bins = 129
+        n_frames = 24
+        S = np.full((n_bins, n_frames), 0.01, dtype=np.float64)
+        whistle_bins = np.round(np.linspace(20, 42, n_frames)).astype(int)
+        for time_index, bin_index in enumerate(whistle_bins.tolist()):
+            S[bin_index, time_index] = 12.0
+            if bin_index + 1 < n_bins:
+                S[bin_index + 1, time_index] = 5.0
+
+        S_path = self.tmp_path / "S_whistle.npy"
+        whistle_path = self.tmp_path / "whistle.npy"
+        sweep_path = self.tmp_path / "sweep.npy"
+        np.save(S_path, S)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power", hop_len=80)
+
+        whistle_result = whistle_track(
+            S_ref=to_uri(S_path),
+            out_ref=to_uri(whistle_path),
+            fs=fs,
+            min_duration_s=0.1,
+            min_bandwidth_hz=300.0,
+            max_gap_s=0.02,
+        )
+        self.assertTrue(whistle_result["ok"])
+        self.assertEqual(whistle_result["count"], 1)
+
+        whistle_table = np.load(whistle_path)
+        self.assertEqual(whistle_table.shape, (1, 13))
+        self.assertGreater(float(whistle_table[0, 9]), 600.0)
+
+        sweep_result = fm_sweep_detect(
+            S_ref=to_uri(S_path),
+            out_ref=to_uri(sweep_path),
+            fs=fs,
+            direction="up",
+            min_duration_s=0.1,
+            min_bandwidth_hz=400.0,
+        )
+        self.assertTrue(sweep_result["ok"])
+        self.assertEqual(sweep_result["count"], 1)
+
+        sweep_table = np.load(sweep_path)
+        self.assertEqual(sweep_table.shape, (1, 12))
+        self.assertEqual(float(sweep_table[0, 9]), 1.0)
+
+    def test_transient_call_segment_detects_two_bursts(self) -> None:
+        fs = 4000.0
+        t = np.arange(0, 2.0, 1.0 / fs, dtype=np.float64)
+        x = np.zeros_like(t)
+        idx1 = (t >= 0.20) & (t <= 0.28)
+        idx2 = (t >= 1.00) & (t <= 1.12)
+        x[idx1] = 0.8 * np.sin(2.0 * np.pi * 350.0 * t[idx1])
+        x[idx2] = 0.8 * np.sin(2.0 * np.pi * 420.0 * t[idx2])
+
+        x_path = self.tmp_path / "x_transient.npy"
+        seg_path = self.tmp_path / "segments.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        result = transient_call_segment(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(seg_path),
+            fs=fs,
+            frame_len=128,
+            hop_len=32,
+            pad_s=0.01,
+            merge_gap_s=0.03,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 2)
+
+        segments = np.load(seg_path)
+        self.assertEqual(segments.shape, (2, 9))
+        self.assertAlmostEqual(float(segments[0, 4]), 0.19, delta=0.03)
+        self.assertAlmostEqual(float(segments[1, 4]), 0.99, delta=0.03)
+
+    def test_chorus_detect_identifies_dense_interval(self) -> None:
+        fs = 4000.0
+        n_bins = 65
+        n_frames = 30
+        S = np.full((n_bins, n_frames), 0.01, dtype=np.float64)
+        S[10:34, 8:23] = 8.0
+
+        S_path = self.tmp_path / "S_chorus.npy"
+        chorus_path = self.tmp_path / "chorus.npy"
+        np.save(S_path, S)
+        write_meta(S_path, fs=fs, axis_time=-1, units="power", hop_len=400)
+
+        result = chorus_detect(
+            S_ref=to_uri(S_path),
+            out_ref=to_uri(chorus_path),
+            fs=fs,
+            min_occupancy=0.3,
+            min_duration_s=1.0,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 1)
+
+        chorus_table = np.load(chorus_path)
+        self.assertEqual(chorus_table.shape, (1, 9))
+        self.assertAlmostEqual(float(chorus_table[0, 1]), 8.0, delta=1.0)
+        self.assertGreater(float(chorus_table[0, 7]), 0.3)
+
+    def test_biologic_periodicity_autocorr_and_event_ipi(self) -> None:
+        fs = 2000.0
+        t = np.arange(0, 4096, dtype=np.float64) / fs
+        mod_hz = 5.0
+        x = (1.0 + 0.5 * np.sin(2.0 * np.pi * mod_hz * t)) * np.cos(2.0 * np.pi * 250.0 * t)
+
+        x_path = self.tmp_path / "x_period.npy"
+        period_path = self.tmp_path / "period.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        autocorr_result = biologic_periodicity(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(period_path),
+            fs=fs,
+            method="autocorr",
+            period_range_s=[0.1, 0.3],
+        )
+        self.assertTrue(autocorr_result["ok"])
+
+        table = np.load(period_path)
+        best_idx = int(np.argmax(table[:, 4]))
+        self.assertAlmostEqual(float(table[best_idx, 3]), mod_hz, delta=0.5)
+
+        click_table = np.array(
+            [
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.10, 0.0, 1.0, 1.0, 0.1, 6.0],
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.30, 0.0, 1.0, 1.0, 0.1, 6.0],
+                [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.50, 0.0, 1.0, 1.0, 0.1, 6.0],
+                [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.70, 0.0, 1.0, 1.0, 0.1, 6.0],
+            ],
+            dtype=np.float64,
+        )
+        clicks_path = self.tmp_path / "click_table.npy"
+        period_events_path = self.tmp_path / "period_events.npy"
+        np.save(clicks_path, click_table)
+        Path(str(clicks_path) + ".meta.json").write_text(
+            json.dumps(
+                {
+                    "fs": fs,
+                    "shape": list(click_table.shape),
+                    "dtype": str(click_table.dtype),
+                    "axis_time": None,
+                    "units": "click-event-table",
+                    "channels": [],
+                    "tool": "test",
+                    "version": "1.0.0-draft",
+                    "columns": [
+                        "event_id",
+                        "channel_index",
+                        "start_sample",
+                        "end_sample",
+                        "peak_sample",
+                        "start_time_s",
+                        "end_time_s",
+                        "peak_time_s",
+                        "width_ms",
+                        "peak_value",
+                        "energy",
+                        "noise_floor",
+                        "threshold_db_rel_noise_floor",
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        event_result = biologic_periodicity(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(period_events_path),
+            fs=fs,
+            events_ref=to_uri(clicks_path),
+            method="event_ipi",
+            period_range_s=[0.15, 0.25],
+        )
+        self.assertTrue(event_result["ok"])
+        event_table = np.load(period_events_path)
+        self.assertTrue(np.any(np.isclose(event_table[:, 2], 0.2, atol=0.03)))
+        self.assertTrue(np.all(event_table[:, 5] == 1.0))
+
+    def test_bioacoustic_class_summary_prefers_impulsive_biologic(self) -> None:
+        fs = 4000.0
+        n = 4096
+        x = np.zeros(n, dtype=np.float64)
+        click_shape = np.array([0.0, 0.6, 1.0, 0.6, 0.0], dtype=np.float64)
+        for center in [400, 1200, 2000, 2800]:
+            start = center - 2
+            x[start : start + click_shape.size] += click_shape
+
+        x_path = self.tmp_path / "x_bio_summary.npy"
+        clicks_path = self.tmp_path / "bio_clicks.npy"
+        trains_path = self.tmp_path / "bio_trains.npy"
+        period_path = self.tmp_path / "bio_period.npy"
+        summary_path = self.tmp_path / "bio_summary.md"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        click_detect(x_ref=to_uri(x_path), out_ref=to_uri(clicks_path), fs=fs, threshold_db=6.0, min_width_ms=0.2, max_width_ms=3.0, refractory_ms=50.0)
+        pulse_train_detect(events_ref=to_uri(clicks_path), out_ref=to_uri(trains_path), min_count=4, period_range_s=[0.18, 0.22], jitter_tol=0.1)
+        biologic_periodicity(x_ref=to_uri(x_path), out_ref=to_uri(period_path), fs=fs, events_ref=to_uri(clicks_path), method="event_ipi", period_range_s=[0.15, 0.25])
+
+        result = bioacoustic_class_summary(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(summary_path),
+            fs=fs,
+            events_ref=to_uri(clicks_path),
+            trains_ref=to_uri(trains_path),
+            periodicity_ref=to_uri(period_path),
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["best_class"], "impulsive_biologic")
+
+        summary_text = summary_path.read_text(encoding="utf-8")
+        self.assertIn("Bioacoustic Class Summary", summary_text)
+        self.assertIn("impulsive_biologic", summary_text)
 
     def test_harmonic_grouping_finds_single_family(self) -> None:
         fs = 8000.0
@@ -1204,6 +1478,14 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("sideband_detect\t", output)
         self.assertIn("cepstrum\t", output)
         self.assertIn("modulation_spectrum\t", output)
+        self.assertIn("click_detect\t", output)
+        self.assertIn("pulse_train_detect\t", output)
+        self.assertIn("whistle_track\t", output)
+        self.assertIn("fm_sweep_detect\t", output)
+        self.assertIn("transient_call_segment\t", output)
+        self.assertIn("chorus_detect\t", output)
+        self.assertIn("biologic_periodicity\t", output)
+        self.assertIn("bioacoustic_class_summary\t", output)
         self.assertIn("harmonic_grouping\t", output)
         self.assertIn("inharmonic_series_fit\t", output)
         self.assertIn("intermodulation_detect\t", output)

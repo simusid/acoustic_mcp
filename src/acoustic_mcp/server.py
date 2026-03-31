@@ -9,11 +9,15 @@ from mcp.server.fastmcp import FastMCP
 
 from .services import (
     array_head,
+    bioacoustic_class_summary,
+    biologic_periodicity,
     bin_to_freq,
     bispectrum,
     cfar_detect,
+    chorus_detect,
     clip,
     cepstrum,
+    click_detect,
     coherence,
     correlate,
     csd,
@@ -42,6 +46,7 @@ from .services import (
     line_detect,
     log_mel_spectrogram,
     lofar_spectrogram,
+    fm_sweep_detect,
     mean,
     modulation_spectrum,
     order_track,
@@ -66,12 +71,15 @@ from .services import (
     spectrogram,
     sos_apply,
     stft,
+    transient_call_segment,
     time_to_sample,
     time_vector,
     tonal_track,
     topk_rows,
+    pulse_train_detect,
     wav_sample_rate,
     welch_psd,
+    whistle_track,
     window_blackman,
     window_hamming,
     window_hann,
@@ -482,6 +490,192 @@ def tool_demon_demodulate(
         fs=fs,
         band_ref=band_ref,
         envelope_method=envelope_method,
+    )
+
+
+@mcp.tool(name="click_detect")
+def tool_click_detect(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_ref: str | None = None,
+    threshold_db: float | None = None,
+    min_width_ms: float = 0.05,
+    max_width_ms: float = 5.0,
+    refractory_ms: float = 2.0,
+) -> dict:
+    """Detect short impulsive clicks and pulses in a waveform."""
+    return click_detect(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        band_ref=band_ref,
+        threshold_db=threshold_db,
+        min_width_ms=min_width_ms,
+        max_width_ms=max_width_ms,
+        refractory_ms=refractory_ms,
+    )
+
+
+@mcp.tool(name="pulse_train_detect")
+def tool_pulse_train_detect(
+    events_ref: str,
+    out_ref: str,
+    min_count: int = 3,
+    period_range_s: list[float] | None = None,
+    jitter_tol: float = 0.25,
+) -> dict:
+    """Group click/pulse events into repeated pulse trains."""
+    return pulse_train_detect(
+        events_ref=events_ref,
+        out_ref=out_ref,
+        min_count=min_count,
+        period_range_s=period_range_s,
+        jitter_tol=jitter_tol,
+    )
+
+
+@mcp.tool(name="whistle_track")
+def tool_whistle_track(
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    min_duration_s: float = 0.1,
+    min_bandwidth_hz: float = 100.0,
+    max_gap_s: float = 0.05,
+) -> dict:
+    """Track whistle-like frequency contours across a spectrogram."""
+    return whistle_track(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        fs=fs,
+        axis_freq=axis_freq,
+        axis_time=axis_time,
+        min_duration_s=min_duration_s,
+        min_bandwidth_hz=min_bandwidth_hz,
+        max_gap_s=max_gap_s,
+    )
+
+
+@mcp.tool(name="fm_sweep_detect")
+def tool_fm_sweep_detect(
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    direction: str = "either",
+    min_duration_s: float = 0.05,
+    min_bandwidth_hz: float = 200.0,
+) -> dict:
+    """Detect monotonic up/down FM sweep calls in a spectrogram."""
+    return fm_sweep_detect(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        fs=fs,
+        axis_freq=axis_freq,
+        axis_time=axis_time,
+        direction=direction,
+        min_duration_s=min_duration_s,
+        min_bandwidth_hz=min_bandwidth_hz,
+    )
+
+
+@mcp.tool(name="transient_call_segment")
+def tool_transient_call_segment(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    method: str = "energy",
+    frame_len: int | None = None,
+    hop_len: int | None = None,
+    pad_s: float = 0.05,
+    merge_gap_s: float = 0.1,
+) -> dict:
+    """Segment a waveform into transient call-like intervals."""
+    return transient_call_segment(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        method=method,
+        frame_len=frame_len,
+        hop_len=hop_len,
+        pad_s=pad_s,
+        merge_gap_s=merge_gap_s,
+    )
+
+
+@mcp.tool(name="chorus_detect")
+def tool_chorus_detect(
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    band_ref: str | None = None,
+    min_occupancy: float = 0.3,
+    min_duration_s: float = 5.0,
+) -> dict:
+    """Detect dense chorusing intervals in a spectrogram."""
+    return chorus_detect(
+        S_ref=S_ref,
+        out_ref=out_ref,
+        fs=fs,
+        axis_freq=axis_freq,
+        axis_time=axis_time,
+        band_ref=band_ref,
+        min_occupancy=min_occupancy,
+        min_duration_s=min_duration_s,
+    )
+
+
+@mcp.tool(name="biologic_periodicity")
+def tool_biologic_periodicity(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    events_ref: str | None = None,
+    method: str = "autocorr",
+    period_range_s: list[float] | None = None,
+) -> dict:
+    """Estimate biologically relevant periodicity from waveform or event timing."""
+    return biologic_periodicity(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        events_ref=events_ref,
+        method=method,
+        period_range_s=period_range_s,
+    )
+
+
+@mcp.tool(name="bioacoustic_class_summary")
+def tool_bioacoustic_class_summary(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    S_ref: str | None = None,
+    events_ref: str | None = None,
+    contours_ref: str | None = None,
+    trains_ref: str | None = None,
+    sweeps_ref: str | None = None,
+    chorus_ref: str | None = None,
+    periodicity_ref: str | None = None,
+) -> dict:
+    """Write a conservative broad-class bioacoustic summary from analysis artifacts."""
+    return bioacoustic_class_summary(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        S_ref=S_ref,
+        events_ref=events_ref,
+        contours_ref=contours_ref,
+        trains_ref=trains_ref,
+        sweeps_ref=sweeps_ref,
+        chorus_ref=chorus_ref,
+        periodicity_ref=periodicity_ref,
     )
 
 

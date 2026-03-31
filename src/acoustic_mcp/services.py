@@ -1542,6 +1542,7 @@ def spectrogram(
             axis_time=-1,
             units=f"amplitude^{power}",
             channels=meta.get("channels", "mono"),
+            extra_meta={"frame_len": frame_len_i, "hop_len": hop_len_i, "n_fft": n_fft_i, "power": float(power)},
         )
     except ValueError as exc:
         return safe_error_payload(ToolError("E_PARAM_RANGE", "Invalid spectrogram configuration", {"message": str(exc)}))
@@ -3860,6 +3861,1158 @@ def db_amplitude(*, x_ref: str, out_ref: str, ref: float = 1.0, amin: float = 1e
             units="dB",
             channels=meta.get("channels", "mono"),
         )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def _spectral_time_step_s(meta: dict[str, Any], fs: float) -> float | None:
+    hop_len = meta.get("hop_len")
+    if hop_len is None:
+        return None
+    try:
+        hop_len_i = int(hop_len)
+    except Exception:
+        return None
+    if hop_len_i <= 0:
+        return None
+    return hop_len_i / fs
+
+
+def _load_table_ref(table_ref: str, field_name: str) -> tuple[np.ndarray, list[str], dict[str, Any]]:
+    table, meta = load_array(table_ref, field_name)
+    if table.ndim == 1:
+        if table.size == 0:
+            table = np.empty((0, 0), dtype=np.float64)
+        else:
+            table = table.reshape(1, -1)
+    if table.ndim != 2:
+        raise ToolError("E_SHAPE_MISMATCH", f"{field_name} must reference a 2D table", {"shape": list(table.shape)})
+    columns = meta.get("columns")
+    if not isinstance(columns, list) or any(not isinstance(col, str) for col in columns):
+        raise ToolError("E_REF_INVALID", f"{field_name} metadata must include string columns", {"columns": columns})
+    return np.asarray(table, dtype=np.float64), [str(col) for col in columns], meta
+
+
+def _table_column(columns: list[str], name: str, field_name: str) -> int:
+    if name not in columns:
+        raise ToolError("E_REF_INVALID", f"{field_name} is missing required column {name!r}", {"columns": columns})
+    return columns.index(name)
+
+
+def _resolve_period_range(period_range_s: Any, *, fs: float, n_samples: int) -> tuple[float, float]:
+    if period_range_s is None:
+        low = 1.0 / fs
+        high = max(low * 2.0, min(2.0, max(n_samples / fs / 2.0, low * 2.0)))
+        return low, high
+    values = _coerce_float_sequence("period_range_s", period_range_s)
+    if len(values) != 2:
+        raise ToolError("E_PARAM_RANGE", "period_range_s must contain [min_s, max_s]", {"period_range_s": period_range_s})
+    low, high = values
+    if low <= 0.0 or high <= low:
+        raise ToolError("E_PARAM_RANGE", "period_range_s must satisfy 0 < min < max", {"period_range_s": values})
+    return low, high
+
+
+def _band_mask_from_ref(freqs_hz: np.ndarray, band_ref: str | None, fs: float) -> tuple[np.ndarray, list[float] | None]:
+    if band_ref is None:
+        return np.ones(freqs_hz.shape, dtype=bool), None
+    low_hz, high_hz = _resolve_band_hz_from_ref(band_ref, fs)
+    mask = (freqs_hz >= low_hz) & (freqs_hz <= high_hz)
+    if not np.any(mask):
+        raise ToolError("E_PARAM_RANGE", "band_ref does not overlap the frequency axis", {"band_hz": [low_hz, high_hz]})
+    return mask, [low_hz, high_hz]
+
+
+def _peak_threshold_from_signal(y: np.ndarray, threshold_db: float | None) -> tuple[float, float, float]:
+    abs_y = np.abs(np.asarray(y, dtype=np.float64))
+    noise_floor = float(np.median(abs_y))
+    mad = float(np.median(np.abs(abs_y - noise_floor)))
+    if threshold_db is None:
+        threshold = max(noise_floor + (6.0 * max(mad, np.finfo(np.float64).tiny)), noise_floor * 3.0, np.finfo(np.float64).tiny)
+        threshold_db_rel = 20.0 * np.log10(threshold / max(noise_floor, np.finfo(np.float64).tiny))
+    else:
+        threshold_db_rel = float(threshold_db)
+        threshold = max(noise_floor, np.finfo(np.float64).tiny) * (10.0 ** (threshold_db_rel / 20.0))
+    return threshold, noise_floor, threshold_db_rel
+
+
+def _linked_spectral_contours(
+    mag: np.ndarray,
+    freqs_hz: np.ndarray,
+    *,
+    threshold_db: float,
+    max_peaks: int,
+    max_bin_step: int,
+    max_gap_frames: int,
+) -> list[list[tuple[int, int, float, float]]]:
+    next_track_id = 0
+    active_tracks: dict[int, dict[str, Any]] = {}
+    completed: list[list[tuple[int, int, float, float]]] = []
+
+    for time_index in range(mag.shape[1]):
+        peaks_sorted = sorted(
+            _frame_peak_rows(mag[:, time_index], freqs_hz, threshold_db=threshold_db, max_peaks=max_peaks),
+            key=lambda item: (-item[2], item[0]),
+        )
+
+        candidate_pairs: list[tuple[int, int, float, int, int]] = []
+        for peak_idx, (bin_index, _freq_hz, value_linear, _level_db) in enumerate(peaks_sorted):
+            for track_id, state in active_tracks.items():
+                gap_frames = time_index - int(state["last_time_index"])
+                if gap_frames <= 0 or gap_frames > (max_gap_frames + 1):
+                    continue
+                distance = abs(bin_index - int(state["last_bin"]))
+                if distance <= (max_bin_step * gap_frames):
+                    candidate_pairs.append((gap_frames, distance, -value_linear, track_id, peak_idx))
+
+        assigned_tracks: set[int] = set()
+        assigned_peaks: set[int] = set()
+        assignments: dict[int, tuple[int, float, float]] = {}
+        for _gap_frames, _distance, _neg_value, track_id, peak_idx in sorted(candidate_pairs):
+            if track_id in assigned_tracks or peak_idx in assigned_peaks:
+                continue
+            bin_index, freq_hz, value_linear, _level_db = peaks_sorted[peak_idx]
+            assignments[track_id] = (bin_index, freq_hz, value_linear)
+            assigned_tracks.add(track_id)
+            assigned_peaks.add(peak_idx)
+
+        next_active_tracks: dict[int, dict[str, Any]] = {}
+        for track_id, state in active_tracks.items():
+            if track_id in assignments:
+                bin_index, freq_hz, value_linear = assignments[track_id]
+                points = list(state["points"])
+                points.append((time_index, int(bin_index), float(freq_hz), float(value_linear)))
+                next_active_tracks[track_id] = {
+                    "points": points,
+                    "last_time_index": time_index,
+                    "last_bin": int(bin_index),
+                }
+            elif (time_index - int(state["last_time_index"])) <= max_gap_frames:
+                next_active_tracks[track_id] = state
+            else:
+                completed.append(list(state["points"]))
+
+        for peak_idx, (bin_index, freq_hz, value_linear, _level_db) in enumerate(peaks_sorted):
+            if peak_idx in assigned_peaks:
+                continue
+            next_active_tracks[next_track_id] = {
+                "points": [(time_index, int(bin_index), float(freq_hz), float(value_linear))],
+                "last_time_index": time_index,
+                "last_bin": int(bin_index),
+            }
+            next_track_id += 1
+
+        active_tracks = next_active_tracks
+
+    completed.extend(list(state["points"]) for state in active_tracks.values())
+    return completed
+
+
+def click_detect(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_ref: str | None = None,
+    threshold_db: float | None = None,
+    min_width_ms: float = 0.05,
+    max_width_ms: float = 5.0,
+    refractory_ms: float = 2.0,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "click_detect input must be real-valued", {"dtype": str(x.dtype)})
+
+        fs_val = _resolve_fs(fs, meta)
+        min_width_samples = max(1, int(round(_validate_nonnegative_float("min_width_ms", min_width_ms) * fs_val / 1000.0)))
+        max_width_samples = max(min_width_samples, int(round(_validate_nonnegative_float("max_width_ms", max_width_ms) * fs_val / 1000.0)))
+        refractory_samples = max(1, int(round(_validate_nonnegative_float("refractory_ms", refractory_ms) * fs_val / 1000.0)))
+
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time, -1)
+        x_rows = x_time_last.reshape(-1, x_time_last.shape[-1])
+
+        band_hz: list[float] | None = None
+        if band_ref is not None:
+            low_hz, high_hz = _resolve_band_hz_from_ref(band_ref, fs_val)
+            sos = spsig.butter(4, [low_hz, high_hz], btype="bandpass", fs=fs_val, output="sos")
+            x_rows = spsig.sosfiltfilt(sos, x_rows, axis=-1)
+            band_hz = [low_hz, high_hz]
+
+        rows: list[list[float]] = []
+        thresholds_used: list[float] = []
+        event_id = 0
+        for channel_index, row in enumerate(x_rows):
+            abs_row = np.abs(row)
+            threshold, noise_floor, threshold_db_rel = _peak_threshold_from_signal(abs_row, threshold_db)
+            thresholds_used.append(threshold)
+            peaks, properties = spsig.find_peaks(abs_row, height=threshold, distance=refractory_samples)
+            if peaks.size == 0:
+                continue
+
+            widths, _width_heights, left_ips, right_ips = spsig.peak_widths(abs_row, peaks, rel_height=0.5)
+            for peak_sample, peak_value, width_samples, left_ip, right_ip in zip(
+                peaks.tolist(),
+                properties["peak_heights"].tolist(),
+                widths.tolist(),
+                left_ips.tolist(),
+                right_ips.tolist(),
+                strict=True,
+            ):
+                width_i = max(1, int(round(width_samples)))
+                if width_i < min_width_samples or width_i > max_width_samples:
+                    continue
+                start_sample = max(0, int(np.floor(left_ip)))
+                end_sample = min(row.shape[-1] - 1, int(np.ceil(right_ip)))
+                energy = float(np.sum(np.square(row[start_sample : end_sample + 1])))
+                rows.append(
+                    [
+                        float(event_id),
+                        float(channel_index),
+                        float(start_sample),
+                        float(end_sample),
+                        float(peak_sample),
+                        start_sample / fs_val,
+                        end_sample / fs_val,
+                        peak_sample / fs_val,
+                        (1000.0 * width_i) / fs_val,
+                        float(peak_value),
+                        energy,
+                        noise_floor,
+                        threshold_db_rel,
+                    ]
+                )
+                event_id += 1
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 13), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="click_detect",
+            fs=fs_val,
+            axis_time=None,
+            units="click-event-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "event_id",
+                    "channel_index",
+                    "start_sample",
+                    "end_sample",
+                    "peak_sample",
+                    "start_time_s",
+                    "end_time_s",
+                    "peak_time_s",
+                    "width_ms",
+                    "peak_value",
+                    "energy",
+                    "noise_floor",
+                    "threshold_db_rel_noise_floor",
+                ],
+                "band_hz": band_hz,
+                "min_width_ms": float(min_width_ms),
+                "max_width_ms": float(max_width_ms),
+                "refractory_ms": float(refractory_ms),
+                "threshold_db": threshold_db,
+                "thresholds_used": thresholds_used,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def pulse_train_detect(
+    *,
+    events_ref: str,
+    out_ref: str,
+    min_count: int = 3,
+    period_range_s: list[float] | None = None,
+    jitter_tol: float = 0.25,
+) -> dict[str, Any]:
+    try:
+        min_count_i = _validate_positive_int("min_count", min_count, 2)
+        jitter_tol_v = _validate_nonnegative_float("jitter_tol", jitter_tol)
+        table, columns, meta = _load_table_ref(events_ref, "events_ref")
+        if table.shape[0] == 0:
+            payload = write_array_result(
+                array=np.empty((0, 8), dtype=np.float64),
+                out_ref=out_ref,
+                tool="pulse_train_detect",
+                axis_time=None,
+                units="pulse-train-table",
+                channels=[],
+                extra_meta={
+                    "columns": [
+                        "train_id",
+                        "channel_index",
+                        "start_time_s",
+                        "end_time_s",
+                        "pulse_count",
+                        "mean_ipi_s",
+                        "ipi_std_s",
+                        "regularity_score",
+                    ],
+                    "events_ref": events_ref,
+                },
+            )
+            payload["count"] = 0
+            return payload
+
+        time_col = _table_column(columns, "peak_time_s", "events_ref")
+        channel_col = _table_column(columns, "channel_index", "events_ref")
+        if period_range_s is not None:
+            period_min_s, period_max_s = _resolve_period_range(period_range_s, fs=max(float(meta.get("fs") or 1.0), 1.0), n_samples=2)
+        else:
+            period_min_s, period_max_s = (0.0, float("inf"))
+
+        rows: list[list[float]] = []
+        train_id = 0
+        for channel_value in sorted(set(table[:, channel_col].astype(int).tolist())):
+            times = np.sort(table[table[:, channel_col].astype(int) == channel_value, time_col].astype(np.float64))
+            if times.size < min_count_i:
+                continue
+
+            start_idx = 0
+            while start_idx <= (times.size - min_count_i):
+                first_ipi = float(times[start_idx + 1] - times[start_idx])
+                if first_ipi <= period_min_s or first_ipi >= period_max_s:
+                    start_idx += 1
+                    continue
+
+                ipis = [first_ipi]
+                end_idx = start_idx + 1
+                while end_idx + 1 < times.size:
+                    next_ipi = float(times[end_idx + 1] - times[end_idx])
+                    ref_ipi = float(np.median(ipis))
+                    if next_ipi <= period_min_s or next_ipi >= period_max_s:
+                        break
+                    if abs(next_ipi - ref_ipi) > (jitter_tol_v * max(ref_ipi, np.finfo(np.float64).tiny)):
+                        break
+                    ipis.append(next_ipi)
+                    end_idx += 1
+
+                pulse_count = end_idx - start_idx + 1
+                if pulse_count >= min_count_i:
+                    ipi_arr = np.asarray(ipis, dtype=np.float64)
+                    mean_ipi = float(np.mean(ipi_arr))
+                    std_ipi = float(np.std(ipi_arr))
+                    regularity = 1.0 / (1.0 + (std_ipi / max(mean_ipi, np.finfo(np.float64).tiny)))
+                    rows.append(
+                        [
+                            float(train_id),
+                            float(channel_value),
+                            float(times[start_idx]),
+                            float(times[end_idx]),
+                            float(pulse_count),
+                            mean_ipi,
+                            std_ipi,
+                            regularity,
+                        ]
+                    )
+                    train_id += 1
+                    start_idx = end_idx + 1
+                else:
+                    start_idx += 1
+
+        train_table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 8), dtype=np.float64)
+        payload = write_array_result(
+            array=train_table,
+            out_ref=out_ref,
+            tool="pulse_train_detect",
+            axis_time=None,
+            units="pulse-train-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "train_id",
+                    "channel_index",
+                    "start_time_s",
+                    "end_time_s",
+                    "pulse_count",
+                    "mean_ipi_s",
+                    "ipi_std_s",
+                    "regularity_score",
+                ],
+                "events_ref": events_ref,
+                "min_count": min_count_i,
+                "period_range_s": None if period_range_s is None else [period_min_s, period_max_s],
+                "jitter_tol": jitter_tol_v,
+            },
+        )
+        payload["count"] = int(train_table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def whistle_track(
+    *,
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    min_duration_s: float = 0.1,
+    min_bandwidth_hz: float = 100.0,
+    max_gap_s: float = 0.05,
+) -> dict[str, Any]:
+    try:
+        S, meta = load_array(S_ref, "S_ref")
+        fs_val = _resolve_fs(fs, {})
+        min_duration_s_v = _validate_nonnegative_float("min_duration_s", min_duration_s)
+        min_bandwidth_hz_v = _validate_nonnegative_float("min_bandwidth_hz", min_bandwidth_hz)
+        max_gap_s_v = _validate_nonnegative_float("max_gap_s", max_gap_s)
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
+        mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
+        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        freq_res_hz = freqs_hz[1] - freqs_hz[0] if freqs_hz.size > 1 else fs_val / 2.0
+        time_step_s = _spectral_time_step_s(meta, fs_val)
+        max_gap_frames = max(1, int(np.ceil(max_gap_s_v / max(time_step_s or 1.0, np.finfo(np.float64).tiny))))
+        max_bin_step = max(1, int(np.ceil(max(2.0 * freq_res_hz, min_bandwidth_hz_v / 6.0) / max(freq_res_hz, np.finfo(np.float64).tiny))))
+
+        contour_points = _linked_spectral_contours(
+            mag,
+            freqs_hz,
+            threshold_db=-18.0,
+            max_peaks=20,
+            max_bin_step=max_bin_step,
+            max_gap_frames=max_gap_frames,
+        )
+
+        rows: list[list[float]] = []
+        contour_id = 0
+        for points in contour_points:
+            if len(points) < 2:
+                continue
+            time_indices = np.asarray([item[0] for item in points], dtype=np.float64)
+            freqs = np.asarray([item[2] for item in points], dtype=np.float64)
+            values = np.asarray([item[3] for item in points], dtype=np.float64)
+            duration_frames = int(time_indices[-1] - time_indices[0] + 1)
+            duration_s = duration_frames * time_step_s if time_step_s is not None else float(duration_frames)
+            bandwidth_hz = float(np.max(freqs) - np.min(freqs))
+            if duration_s < min_duration_s_v or bandwidth_hz < min_bandwidth_hz_v:
+                continue
+            slope = 0.0 if len(freqs) < 2 else float((freqs[-1] - freqs[0]) / max(duration_s, np.finfo(np.float64).tiny))
+            curvature = 0.0
+            if len(freqs) >= 3:
+                denom = (time_step_s or 1.0) ** 2
+                curvature = float(np.mean(np.abs(np.diff(freqs, n=2))) / max(denom, np.finfo(np.float64).tiny))
+            rows.append(
+                [
+                    float(contour_id),
+                    float(time_indices[0]),
+                    float(time_indices[-1]),
+                    float(duration_frames),
+                    float(duration_s),
+                    float(freqs[0]),
+                    float(freqs[-1]),
+                    float(np.min(freqs)),
+                    float(np.max(freqs)),
+                    bandwidth_hz,
+                    slope,
+                    curvature,
+                    float(np.mean(values)),
+                ]
+            )
+            contour_id += 1
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 13), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="whistle_track",
+            fs=fs_val,
+            axis_time=None,
+            units="whistle-contour-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "contour_id",
+                    "time_start_index",
+                    "time_end_index",
+                    "duration_frames",
+                    "duration_s",
+                    "freq_start_hz",
+                    "freq_end_hz",
+                    "freq_min_hz",
+                    "freq_max_hz",
+                    "bandwidth_hz",
+                    "slope_hz_per_s",
+                    "curvature_hz_per_s2",
+                    "mean_value_linear",
+                ],
+                "min_duration_s": min_duration_s_v,
+                "min_bandwidth_hz": min_bandwidth_hz_v,
+                "max_gap_s": max_gap_s_v,
+                "time_step_s": time_step_s,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def fm_sweep_detect(
+    *,
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    direction: str = "either",
+    min_duration_s: float = 0.05,
+    min_bandwidth_hz: float = 200.0,
+) -> dict[str, Any]:
+    try:
+        direction_u = str(direction).strip().lower()
+        if direction_u not in {"up", "down", "either"}:
+            raise ToolError("E_PARAM_RANGE", "direction must be up|down|either", {"direction": direction})
+
+        S, meta = load_array(S_ref, "S_ref")
+        fs_val = _resolve_fs(fs, {})
+        min_duration_s_v = _validate_nonnegative_float("min_duration_s", min_duration_s)
+        min_bandwidth_hz_v = _validate_nonnegative_float("min_bandwidth_hz", min_bandwidth_hz)
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
+        mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
+        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        freq_res_hz = freqs_hz[1] - freqs_hz[0] if freqs_hz.size > 1 else fs_val / 2.0
+        time_step_s = _spectral_time_step_s(meta, fs_val) or 1.0
+        contour_points = _linked_spectral_contours(
+            mag,
+            freqs_hz,
+            threshold_db=-16.0,
+            max_peaks=16,
+            max_bin_step=max(1, int(np.ceil((min_bandwidth_hz_v / 4.0) / max(freq_res_hz, np.finfo(np.float64).tiny)))),
+            max_gap_frames=1,
+        )
+
+        rows: list[list[float]] = []
+        sweep_id = 0
+        for points in contour_points:
+            if len(points) < 2:
+                continue
+            time_indices = np.asarray([item[0] for item in points], dtype=np.float64)
+            freqs = np.asarray([item[2] for item in points], dtype=np.float64)
+            values = np.asarray([item[3] for item in points], dtype=np.float64)
+            duration_frames = int(time_indices[-1] - time_indices[0] + 1)
+            duration_s = duration_frames * time_step_s
+            bandwidth_hz = float(np.max(freqs) - np.min(freqs))
+            if duration_s < min_duration_s_v or bandwidth_hz < min_bandwidth_hz_v:
+                continue
+
+            diffs = np.diff(freqs)
+            positive_fraction = float(np.mean(diffs > 0.0)) if diffs.size else 0.0
+            negative_fraction = float(np.mean(diffs < 0.0)) if diffs.size else 0.0
+            monotonicity = max(positive_fraction, negative_fraction)
+            if monotonicity < 0.75:
+                continue
+
+            if positive_fraction >= negative_fraction:
+                direction_code = 1.0
+                if direction_u == "down":
+                    continue
+            else:
+                direction_code = -1.0
+                if direction_u == "up":
+                    continue
+
+            rate_hz_per_s = float((freqs[-1] - freqs[0]) / max(duration_s, np.finfo(np.float64).tiny))
+            rows.append(
+                [
+                    float(sweep_id),
+                    float(time_indices[0]),
+                    float(time_indices[-1]),
+                    float(duration_frames),
+                    float(duration_s),
+                    float(freqs[0]),
+                    float(freqs[-1]),
+                    bandwidth_hz,
+                    rate_hz_per_s,
+                    direction_code,
+                    monotonicity,
+                    float(np.mean(values)),
+                ]
+            )
+            sweep_id += 1
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 12), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="fm_sweep_detect",
+            fs=fs_val,
+            axis_time=None,
+            units="fm-sweep-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "sweep_id",
+                    "time_start_index",
+                    "time_end_index",
+                    "duration_frames",
+                    "duration_s",
+                    "freq_start_hz",
+                    "freq_end_hz",
+                    "bandwidth_hz",
+                    "rate_hz_per_s",
+                    "direction_code",
+                    "monotonicity",
+                    "mean_value_linear",
+                ],
+                "direction_code_meaning": {"1": "up", "-1": "down"},
+                "direction": direction_u,
+                "min_duration_s": min_duration_s_v,
+                "min_bandwidth_hz": min_bandwidth_hz_v,
+                "time_step_s": time_step_s,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def transient_call_segment(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    method: str = "energy",
+    frame_len: int | None = None,
+    hop_len: int | None = None,
+    pad_s: float = 0.05,
+    merge_gap_s: float = 0.1,
+) -> dict[str, Any]:
+    try:
+        method_u = str(method).strip().lower()
+        if method_u != "energy":
+            raise ToolError("E_PARAM_RANGE", "method must be energy", {"method": method})
+
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "transient_call_segment input must be real-valued", {"dtype": str(x.dtype)})
+
+        fs_val = _resolve_fs(fs, meta)
+        frame_len_i = max(1, int(round(0.02 * fs_val))) if frame_len is None else _validate_positive_int("frame_len", frame_len, 1)
+        hop_len_i = max(1, frame_len_i // 2) if hop_len is None else _validate_positive_int("hop_len", hop_len, 1)
+        if hop_len_i > frame_len_i:
+            raise ToolError("E_PARAM_RANGE", "hop_len must be <= frame_len", {"hop_len": hop_len_i, "frame_len": frame_len_i})
+        pad_samples = max(0, int(round(_validate_nonnegative_float("pad_s", pad_s) * fs_val)))
+        merge_gap_samples = max(0, int(round(_validate_nonnegative_float("merge_gap_s", merge_gap_s) * fs_val)))
+
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time, -1)
+        x_rows = x_time_last.reshape(-1, x_time_last.shape[-1])
+
+        rows: list[list[float]] = []
+        segment_id = 0
+        window = np.ones(frame_len_i, dtype=np.float64) / frame_len_i
+        for channel_index, row in enumerate(x_rows):
+            envelope = np.sqrt(np.convolve(np.square(row), window, mode="same"))
+            sampled = envelope[::hop_len_i]
+            baseline = float(np.median(sampled))
+            mad = float(np.median(np.abs(sampled - baseline)))
+            threshold = max(baseline + (4.0 * max(mad, np.finfo(np.float64).tiny)), baseline * 2.0, np.finfo(np.float64).tiny)
+            active = sampled >= threshold
+            if not np.any(active):
+                continue
+
+            intervals: list[tuple[int, int]] = []
+            start_idx: int | None = None
+            for idx, flag in enumerate(active.tolist()):
+                if flag and start_idx is None:
+                    start_idx = idx
+                elif (not flag) and start_idx is not None:
+                    intervals.append((start_idx, idx - 1))
+                    start_idx = None
+            if start_idx is not None:
+                intervals.append((start_idx, active.size - 1))
+
+            merged: list[tuple[int, int]] = []
+            for interval_start, interval_end in intervals:
+                start_sample = max(0, (interval_start * hop_len_i) - pad_samples)
+                end_sample = min(row.shape[-1] - 1, (interval_end * hop_len_i) + frame_len_i + pad_samples)
+                if merged and (start_sample - merged[-1][1]) <= merge_gap_samples:
+                    merged[-1] = (merged[-1][0], end_sample)
+                else:
+                    merged.append((start_sample, end_sample))
+
+            for start_sample, end_sample in merged:
+                segment = row[start_sample : end_sample + 1]
+                rows.append(
+                    [
+                        float(segment_id),
+                        float(channel_index),
+                        float(start_sample),
+                        float(end_sample),
+                        start_sample / fs_val,
+                        end_sample / fs_val,
+                        (end_sample - start_sample + 1) / fs_val,
+                        float(np.max(np.abs(segment))),
+                        float(np.sqrt(np.mean(np.square(segment)))),
+                    ]
+                )
+                segment_id += 1
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 9), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="transient_call_segment",
+            fs=fs_val,
+            axis_time=None,
+            units="segment-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "segment_id",
+                    "channel_index",
+                    "start_sample",
+                    "end_sample",
+                    "start_time_s",
+                    "end_time_s",
+                    "duration_s",
+                    "peak_value",
+                    "rms_value",
+                ],
+                "method": method_u,
+                "frame_len": frame_len_i,
+                "hop_len": hop_len_i,
+                "pad_s": float(pad_s),
+                "merge_gap_s": float(merge_gap_s),
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def chorus_detect(
+    *,
+    S_ref: str,
+    out_ref: str,
+    fs: float,
+    axis_freq: int = -2,
+    axis_time: int = -1,
+    band_ref: str | None = None,
+    min_occupancy: float = 0.3,
+    min_duration_s: float = 5.0,
+) -> dict[str, Any]:
+    try:
+        min_occupancy_v = float(min_occupancy)
+        if not (0.0 < min_occupancy_v <= 1.0):
+            raise ToolError("E_PARAM_RANGE", "min_occupancy must lie in (0, 1]", {"min_occupancy": min_occupancy})
+        min_duration_s_v = _validate_nonnegative_float("min_duration_s", min_duration_s)
+
+        S, meta = load_array(S_ref, "S_ref")
+        fs_val = _resolve_fs(fs, {})
+        S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
+        plane = np.abs(np.asarray(S_ft, dtype=np.complex128)) if np.iscomplexobj(S_ft) else np.asarray(S_ft, dtype=np.float64)
+        freqs_hz = _one_sided_freq_grid(plane.shape[0], fs_val)
+        band_mask, band_hz = _band_mask_from_ref(freqs_hz, band_ref, fs_val)
+        band_plane = plane[band_mask, :]
+        if band_plane.shape[0] == 0:
+            raise ToolError("E_PARAM_RANGE", "No frequency bins remain after band selection", {})
+
+        level_rel = np.empty_like(band_plane, dtype=np.float64)
+        for time_index in range(band_plane.shape[1]):
+            frame = band_plane[:, time_index]
+            frame_max = float(np.max(frame))
+            if np.min(frame) >= 0.0 and frame_max > 0.0:
+                level_rel[:, time_index] = 20.0 * np.log10(np.maximum(frame, np.finfo(np.float64).tiny) / frame_max)
+            else:
+                level_rel[:, time_index] = frame - frame_max
+
+        active = level_rel >= -12.0
+        occupancy = np.mean(active, axis=0)
+        time_step_s = _spectral_time_step_s(meta, fs_val) or 1.0
+        min_frames = max(1, int(np.ceil(min_duration_s_v / time_step_s)))
+
+        rows: list[list[float]] = []
+        chorus_id = 0
+        start_idx: int | None = None
+        for time_index, value in enumerate(occupancy.tolist()):
+            if value >= min_occupancy_v and start_idx is None:
+                start_idx = time_index
+            elif value < min_occupancy_v and start_idx is not None:
+                if (time_index - start_idx) >= min_frames:
+                    interval_active = active[:, start_idx:time_index]
+                    bin_activity = np.mean(interval_active, axis=1) >= 0.4
+                    active_freqs = freqs_hz[band_mask][bin_activity]
+                    if active_freqs.size == 0:
+                        active_freqs = freqs_hz[band_mask]
+                    rows.append(
+                        [
+                            float(chorus_id),
+                            float(start_idx),
+                            float(time_index - 1),
+                            float(time_index - start_idx),
+                            float((time_index - start_idx) * time_step_s),
+                            float(np.min(active_freqs)),
+                            float(np.max(active_freqs)),
+                            float(np.mean(occupancy[start_idx:time_index])),
+                            float(np.mean(band_plane[:, start_idx:time_index])),
+                        ]
+                    )
+                    chorus_id += 1
+                start_idx = None
+        if start_idx is not None and (occupancy.size - start_idx) >= min_frames:
+            interval_active = active[:, start_idx:]
+            bin_activity = np.mean(interval_active, axis=1) >= 0.4
+            active_freqs = freqs_hz[band_mask][bin_activity]
+            if active_freqs.size == 0:
+                active_freqs = freqs_hz[band_mask]
+            rows.append(
+                [
+                    float(chorus_id),
+                    float(start_idx),
+                    float(occupancy.size - 1),
+                    float(occupancy.size - start_idx),
+                    float((occupancy.size - start_idx) * time_step_s),
+                    float(np.min(active_freqs)),
+                    float(np.max(active_freqs)),
+                    float(np.mean(occupancy[start_idx:])),
+                    float(np.mean(band_plane[:, start_idx:])),
+                ]
+            )
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 9), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="chorus_detect",
+            fs=fs_val,
+            axis_time=None,
+            units="chorus-interval-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "chorus_id",
+                    "time_start_index",
+                    "time_end_index",
+                    "duration_frames",
+                    "duration_s",
+                    "freq_low_hz",
+                    "freq_high_hz",
+                    "mean_occupancy",
+                    "mean_value",
+                ],
+                "band_hz": band_hz,
+                "min_occupancy": min_occupancy_v,
+                "min_duration_s": min_duration_s_v,
+                "time_step_s": time_step_s,
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def biologic_periodicity(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    events_ref: str | None = None,
+    method: str = "autocorr",
+    period_range_s: list[float] | None = None,
+) -> dict[str, Any]:
+    try:
+        method_u = str(method).strip().lower()
+        if method_u not in {"autocorr", "event_ipi"}:
+            raise ToolError("E_PARAM_RANGE", "method must be autocorr|event_ipi", {"method": method})
+
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "biologic_periodicity input must be real-valued", {"dtype": str(x.dtype)})
+        fs_val = _resolve_fs(fs, meta)
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time, -1)
+        x_rows = x_time_last.reshape(-1, x_time_last.shape[-1])
+        period_min_s, period_max_s = _resolve_period_range(period_range_s, fs=fs_val, n_samples=x_rows.shape[-1])
+
+        rows: list[list[float]] = []
+        if events_ref is not None and method_u == "event_ipi":
+            event_table, event_columns, _event_meta = _load_table_ref(events_ref, "events_ref")
+            time_col = _table_column(event_columns, "peak_time_s", "events_ref")
+            channel_col = _table_column(event_columns, "channel_index", "events_ref")
+            for channel_value in sorted(set(event_table[:, channel_col].astype(int).tolist())):
+                times = np.sort(event_table[event_table[:, channel_col].astype(int) == channel_value, time_col].astype(np.float64))
+                if times.size < 2:
+                    continue
+                ipis = np.diff(times)
+                ipis = ipis[(ipis >= period_min_s) & (ipis <= period_max_s)]
+                if ipis.size == 0:
+                    continue
+                bins = min(max(8, int(np.ceil(np.sqrt(ipis.size)))), 64)
+                hist, edges = np.histogram(ipis, bins=bins, range=(period_min_s, period_max_s))
+                order = np.argsort(hist)[::-1]
+                for rank, peak_idx in enumerate(order[:5].tolist()):
+                    if hist[peak_idx] <= 0:
+                        continue
+                    period_s = float(0.5 * (edges[peak_idx] + edges[peak_idx + 1]))
+                    rows.append(
+                        [
+                            float(channel_value),
+                            float(rank),
+                            period_s,
+                            1.0 / period_s,
+                            float(hist[peak_idx] / max(np.max(hist), 1)),
+                            1.0,
+                            float(hist[peak_idx]),
+                        ]
+                    )
+        else:
+            min_lag = max(1, int(np.floor(period_min_s * fs_val)))
+            max_lag = min(x_rows.shape[-1] - 1, int(np.ceil(period_max_s * fs_val)))
+            for channel_index, row in enumerate(x_rows):
+                envelope = np.abs(spsig.hilbert(row, axis=-1))
+                envelope = envelope - np.mean(envelope)
+                ac = spsig.correlate(envelope, envelope, mode="full", method="fft")[row.shape[-1] - 1 :]
+                ac = ac / max(float(ac[0]), np.finfo(np.float64).tiny)
+                candidate = ac[min_lag : max_lag + 1]
+                if candidate.size == 0:
+                    continue
+                peak_idx, _ = spsig.find_peaks(candidate)
+                if peak_idx.size == 0:
+                    peak_idx = np.asarray([int(np.argmax(candidate))], dtype=np.int64)
+                strengths = candidate[peak_idx]
+                order = np.argsort(strengths)[::-1][:5]
+                for rank, idx in enumerate(order.tolist()):
+                    lag = int(peak_idx[idx] + min_lag)
+                    period_s = lag / fs_val
+                    rows.append(
+                        [
+                            float(channel_index),
+                            float(rank),
+                            float(period_s),
+                            1.0 / period_s,
+                            float(strengths[idx]),
+                            0.0,
+                            float(lag),
+                        ]
+                    )
+
+        table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, 7), dtype=np.float64)
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="biologic_periodicity",
+            fs=fs_val,
+            axis_time=None,
+            units="periodicity-table",
+            channels=[],
+            extra_meta={
+                "columns": [
+                    "channel_index",
+                    "rank",
+                    "period_s",
+                    "rate_hz",
+                    "strength",
+                    "source_code",
+                    "support",
+                ],
+                "source_code_meaning": {"0": "autocorr", "1": "event_ipi"},
+                "events_ref": events_ref,
+                "method": method_u,
+                "period_range_s": [period_min_s, period_max_s],
+            },
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def bioacoustic_class_summary(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    S_ref: str | None = None,
+    events_ref: str | None = None,
+    contours_ref: str | None = None,
+    trains_ref: str | None = None,
+    sweeps_ref: str | None = None,
+    chorus_ref: str | None = None,
+    periodicity_ref: str | None = None,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "bioacoustic_class_summary input must be real-valued", {"dtype": str(x.dtype)})
+        fs_val = _resolve_fs(fs, meta)
+        axis_time_meta = meta.get("axis_time", -1)
+        axis_time = -1 if axis_time_meta is None else _normalize_axis(axis_time_meta, x.ndim)
+        x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time, -1)
+        rms_value = float(np.sqrt(np.mean(np.square(x_time_last))))
+        peak_value = float(np.max(np.abs(x_time_last)))
+        crest_factor = peak_value / max(rms_value, np.finfo(np.float64).tiny)
+        duration_s = x_time_last.shape[-1] / fs_val
+
+        event_count = 0
+        events_per_s = 0.0
+        if events_ref is not None:
+            event_table, _event_cols, _event_meta = _load_table_ref(events_ref, "events_ref")
+            event_count = int(event_table.shape[0])
+            events_per_s = event_count / max(duration_s, np.finfo(np.float64).tiny)
+
+        contour_count = 0
+        mean_contour_bandwidth = 0.0
+        if contours_ref is not None:
+            contour_table, contour_cols, _ = _load_table_ref(contours_ref, "contours_ref")
+            contour_count = int(contour_table.shape[0])
+            if contour_count > 0 and "bandwidth_hz" in contour_cols:
+                mean_contour_bandwidth = float(np.mean(contour_table[:, contour_cols.index("bandwidth_hz")]))
+
+        sweep_count = 0
+        mean_sweep_rate = 0.0
+        if sweeps_ref is not None:
+            sweep_table, sweep_cols, _ = _load_table_ref(sweeps_ref, "sweeps_ref")
+            sweep_count = int(sweep_table.shape[0])
+            if sweep_count > 0 and "rate_hz_per_s" in sweep_cols:
+                mean_sweep_rate = float(np.mean(np.abs(sweep_table[:, sweep_cols.index("rate_hz_per_s")])))
+
+        train_count = 0
+        mean_train_regularity = 0.0
+        if trains_ref is not None:
+            train_table, train_cols, _ = _load_table_ref(trains_ref, "trains_ref")
+            train_count = int(train_table.shape[0])
+            if train_count > 0 and "regularity_score" in train_cols:
+                mean_train_regularity = float(np.mean(train_table[:, train_cols.index("regularity_score")]))
+
+        chorus_count = 0
+        mean_chorus_occupancy = 0.0
+        if chorus_ref is not None:
+            chorus_table, chorus_cols, _ = _load_table_ref(chorus_ref, "chorus_ref")
+            chorus_count = int(chorus_table.shape[0])
+            if chorus_count > 0 and "mean_occupancy" in chorus_cols:
+                mean_chorus_occupancy = float(np.mean(chorus_table[:, chorus_cols.index("mean_occupancy")]))
+
+        top_period_rate_hz = 0.0
+        periodicity_strength = 0.0
+        if periodicity_ref is not None:
+            periodicity_table, periodicity_cols, _ = _load_table_ref(periodicity_ref, "periodicity_ref")
+            if periodicity_table.shape[0] > 0:
+                strength_idx = _table_column(periodicity_cols, "strength", "periodicity_ref")
+                rate_idx = _table_column(periodicity_cols, "rate_hz", "periodicity_ref")
+                best_idx = int(np.argmax(periodicity_table[:, strength_idx]))
+                top_period_rate_hz = float(periodicity_table[best_idx, rate_idx])
+                periodicity_strength = float(periodicity_table[best_idx, strength_idx])
+
+        machinery_like_score = 0.0
+        persistent_bin_count = 0
+        if S_ref is not None:
+            S, s_meta = load_array(S_ref, "S_ref")
+            S_ft = _spectral_plane_2d(S, axis_freq=-2, axis_time=-1)
+            plane = np.abs(np.asarray(S_ft, dtype=np.complex128)) if np.iscomplexobj(S_ft) else np.asarray(S_ft, dtype=np.float64)
+            if plane.shape[1] > 0:
+                frame_max = np.maximum(np.max(plane, axis=0, keepdims=True), np.finfo(np.float64).tiny)
+                if np.min(plane) >= 0.0:
+                    rel = 20.0 * np.log10(np.maximum(plane, np.finfo(np.float64).tiny) / frame_max)
+                else:
+                    rel = plane - frame_max
+                persistence = np.mean(rel >= -12.0, axis=1)
+                persistent_bins = persistence >= 0.6
+                persistent_bin_count = int(np.sum(persistent_bins))
+                occupancy_mean = float(np.mean(np.mean(rel >= -12.0, axis=0)))
+                machinery_like_score = min(1.0, persistent_bin_count / 5.0) * max(0.0, 1.0 - min(1.0, occupancy_mean))
+
+        impulsive_biologic_score = min(1.0, max(0.0, (crest_factor - 3.0) / 8.0) + min(0.35, 0.08 * np.log1p(event_count)) + min(0.25, 0.15 * train_count))
+        tonal_fm_biologic_score = min(1.0, min(0.6, 0.12 * contour_count + 0.18 * sweep_count) + min(0.2, mean_contour_bandwidth / 2000.0) + min(0.2, mean_sweep_rate / 5000.0))
+        chorusing_biologic_score = min(1.0, (0.4 * min(chorus_count, 2)) + (0.6 * mean_chorus_occupancy))
+        if train_count > 0:
+            impulsive_biologic_score = min(1.0, impulsive_biologic_score + (0.15 * mean_train_regularity))
+        if periodicity_strength > 0.0 and 0.5 <= top_period_rate_hz <= 50.0:
+            impulsive_biologic_score = min(1.0, impulsive_biologic_score + (0.1 * min(periodicity_strength, 1.0)))
+
+        scores = {
+            "impulsive_biologic": float(impulsive_biologic_score),
+            "tonal_fm_biologic": float(tonal_fm_biologic_score),
+            "chorusing_biologic": float(chorusing_biologic_score),
+            "machinery_like_tonal": float(machinery_like_score),
+        }
+        top_score = max(scores.values()) if scores else 0.0
+        scores["broadband_ambiguous"] = float(max(0.2, 1.0 - top_score))
+        best_class = max(scores, key=scores.get)
+
+        rationale: list[str] = []
+        if event_count > 0:
+            rationale.append(f"Detected {event_count} click/pulse events ({events_per_s:.2f} events/s).")
+        if train_count > 0:
+            rationale.append(f"Detected {train_count} pulse-train candidates with mean regularity {mean_train_regularity:.2f}.")
+        if contour_count > 0:
+            rationale.append(f"Detected {contour_count} whistle-like contours with mean bandwidth {mean_contour_bandwidth:.1f} Hz.")
+        if sweep_count > 0:
+            rationale.append(f"Detected {sweep_count} FM sweep candidates with mean |rate| {mean_sweep_rate:.1f} Hz/s.")
+        if chorus_count > 0:
+            rationale.append(f"Detected {chorus_count} chorus intervals with mean occupancy {mean_chorus_occupancy:.2f}.")
+        if periodicity_ref is not None and periodicity_strength > 0.0:
+            rationale.append(f"Top periodicity candidate: {top_period_rate_hz:.2f} Hz (strength {periodicity_strength:.2f}).")
+        if S_ref is not None:
+            rationale.append(f"Persistent narrowband bin count estimate: {persistent_bin_count}.")
+        if not rationale:
+            rationale.append("No biologic-specific artifacts were provided; summary relies only on waveform crest factor and optional spectrogram persistence.")
+
+        lines = [
+            "# Bioacoustic Class Summary",
+            "",
+            "## Recording Metrics",
+            f"- Duration (s): {duration_s:.3f}",
+            f"- RMS: {rms_value:.6g}",
+            f"- Peak: {peak_value:.6g}",
+            f"- Crest factor: {crest_factor:.3f}",
+            "",
+            "## Heuristic Class Scores",
+        ]
+        for label, score in sorted(scores.items(), key=lambda item: (-item[1], item[0])):
+            lines.append(f"- {label}: {score:.3f}")
+        lines.extend(
+            [
+                "",
+                "## Most Consistent Broad Class",
+                f"- {best_class}",
+                "",
+                "## Rationale",
+            ]
+        )
+        for item in rationale:
+            lines.append(f"- {item}")
+        lines.extend(
+            [
+                "",
+                "## Caveat",
+                "- This is a coarse heuristic summary intended to compare broad biologic-style structure against machinery-like tonals; it is not a species classifier.",
+            ]
+        )
+
+        payload = write_text_result(
+            text="\n".join(lines) + "\n",
+            out_ref=out_ref,
+            tool="bioacoustic_class_summary",
+            extra_meta={
+                "class_scores": scores,
+                "best_class": best_class,
+                "events_ref": events_ref,
+                "contours_ref": contours_ref,
+                "trains_ref": trains_ref,
+                "sweeps_ref": sweeps_ref,
+                "chorus_ref": chorus_ref,
+                "periodicity_ref": periodicity_ref,
+            },
+        )
+        payload["class_scores"] = scores
+        payload["best_class"] = best_class
+        return payload
     except Exception as exc:
         return safe_error_payload(exc)
 
