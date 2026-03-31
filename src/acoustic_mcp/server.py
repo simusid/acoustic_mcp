@@ -53,6 +53,7 @@ from .services import (
     fm_sweep_detect,
     mean,
     modulation_spectrum,
+    noise_floor_estimate,
     order_track,
     overlap_add,
     partial_track,
@@ -966,6 +967,26 @@ def tool_snr_estimate(
         signal_region_ref=signal_region_ref,
         noise_region_ref=noise_region_ref,
         axis=axis,
+    )
+
+
+@mcp.tool(name="noise_floor_estimate")
+def tool_noise_floor_estimate(
+    x_ref: str,
+    out_ref: str,
+    axis: int = -1,
+    method: str = "median",
+    percentile: float = 25.0,
+    keepdims: bool = False,
+) -> dict:
+    """Estimate a robust background floor along the selected axis."""
+    return noise_floor_estimate(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        axis=axis,
+        method=method,
+        percentile=percentile,
+        keepdims=keepdims,
     )
 
 

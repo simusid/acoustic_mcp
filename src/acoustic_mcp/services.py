@@ -3446,6 +3446,54 @@ def snr_estimate(
         return safe_error_payload(exc)
 
 
+def noise_floor_estimate(
+    *,
+    x_ref: str,
+    out_ref: str,
+    axis: int = -1,
+    method: str = "median",
+    percentile: float = 25.0,
+    keepdims: bool = False,
+) -> dict[str, Any]:
+    try:
+        method_n = str(method).strip().lower()
+        if method_n not in {"median", "percentile"}:
+            raise ToolError("E_PARAM_RANGE", "method must be median|percentile", {"method": method})
+
+        percentile_v = float(percentile)
+        if not (0.0 <= percentile_v <= 100.0):
+            raise ToolError("E_PARAM_RANGE", "percentile must lie in [0, 100]", {"percentile": percentile})
+
+        x, meta = load_array(x_ref, "x_ref")
+        axis_n = _normalize_axis(axis, x.ndim)
+        magnitude = np.abs(np.asarray(x, dtype=np.complex128 if np.iscomplexobj(x) else np.float64))
+        if method_n == "median":
+            noise_floor = np.median(magnitude, axis=axis_n, keepdims=keepdims)
+            percentile_used = 50.0
+        else:
+            noise_floor = np.percentile(magnitude, q=percentile_v, axis=axis_n, keepdims=keepdims)
+            percentile_used = percentile_v
+
+        axis_time = _reduced_axis_time(meta.get("axis_time", -1), axis_n, keepdims, x.ndim)
+        return write_array_result(
+            array=np.asarray(noise_floor, dtype=np.float64),
+            out_ref=out_ref,
+            tool="noise_floor_estimate",
+            fs=meta.get("fs"),
+            axis_time=axis_time,
+            units=meta.get("units", "normalized"),
+            channels=meta.get("channels", "mono"),
+            extra_meta={
+                "method": method_n,
+                "percentile": percentile_used,
+                "computed_on": "magnitude",
+                "keepdims": bool(keepdims),
+            },
+        )
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def spl(
     *,
     x_ref: str,

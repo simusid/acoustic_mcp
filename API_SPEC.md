@@ -179,6 +179,10 @@ Notes:
 10. `clarity_c80`
 11. `drr`
 
+## 8.2.1 Planned Noise Characterization (TODO)
+1. `band_noise_levels`
+2. `ambient_noise_summary`
+
 ## 8.3 Proposed Image-Derived Spectrogram Interop (Not Yet Implemented)
 These tools are intended for cases where users only have a rendered spectrogram image
 exported from plotting software such as `matplotlib.pyplot` rather than the original
@@ -248,6 +252,23 @@ Request:
 ```
 Rules:
 - Output is real vector length `n`.
+
+### 9.4.1 `noise_floor_estimate`
+Request:
+```json
+{
+  "x_ref": "file:///abs/path/x.npy",
+  "out_ref": "file:///abs/path/noise_floor.npy",
+  "axis": -1,
+  "method": "median",
+  "percentile": 25.0,
+  "keepdims": false
+}
+```
+Rules:
+- `method` must be `median` or `percentile`.
+- Estimation is performed on magnitude values (`abs(x)` for complex inputs).
+- When `method="median"`, the effective percentile is 50.
 
 ### 9.5 `frame`
 Request:

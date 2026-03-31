@@ -173,7 +173,12 @@ These are not yet implemented, but they are high-priority placeholders for a mor
 - `energy_detect(x_ref, out_ref, axis=-1, threshold, normalize=False)`
 - `line_detect(S_ref, out_ref, axis_freq=-2, axis_time=-1, det_ref=None, threshold_ref=None, method="hough")`
 - `snr_estimate(x_ref, out_ref, signal_region_ref=None, noise_region_ref=None, axis=-1)`
+- `noise_floor_estimate(x_ref, out_ref, axis=-1, method="median", percentile=25.0, keepdims=False)`
 - `false_alarm_rate(det_ref, out_ref, truth_ref=None, axis=-1)`
+
+### Noise Characterization Roadmap
+- `band_noise_levels(...)` TODO: planned band-limited noise summaries for operational frequency bands.
+- `ambient_noise_summary(...)` TODO: planned compact environment-level noise characterization output.
 
 ### 12) Active Sonar and Doppler Processing
 - `matched_filter(x_ref, h_ref, out_ref, mode="full", normalize=False)`

@@ -65,6 +65,7 @@ from acoustic_mcp.services import (
     fm_sweep_detect,
     mean,
     modulation_spectrum,
+    noise_floor_estimate,
     order_track,
     overlap_add,
     partial_track,
@@ -558,6 +559,48 @@ class ServiceTests(unittest.TestCase):
 
         meta = json.loads(Path(str(peaks_path) + ".meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["columns"], ["time_index", "bin_index", "freq_hz", "value_linear", "level_db_rel_frame"])
+
+    def test_noise_floor_estimate_supports_median_and_percentile_modes(self) -> None:
+        x = np.array(
+            [
+                [1.0, 2.0, 100.0, 2.0],
+                [3.0, 4.0, 5.0, 6.0],
+            ],
+            dtype=np.float64,
+        )
+        x_path = self.tmp_path / "x_noise_floor.npy"
+        median_out = self.tmp_path / "noise_floor_median.npy"
+        percentile_out = self.tmp_path / "noise_floor_percentile.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=4000.0, axis_time=-1, units="power", channels=["h0", "h1"])
+
+        median_result = noise_floor_estimate(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(median_out),
+            axis=-1,
+            method="median",
+        )
+        percentile_result = noise_floor_estimate(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(percentile_out),
+            axis=-1,
+            method="percentile",
+            percentile=25.0,
+            keepdims=True,
+        )
+
+        self.assertTrue(median_result["ok"])
+        self.assertTrue(percentile_result["ok"])
+        self.assertTrue(np.allclose(np.load(median_out), np.array([2.0, 4.5], dtype=np.float64)))
+        self.assertTrue(np.allclose(np.load(percentile_out), np.array([[1.75], [3.75]], dtype=np.float64)))
+
+        median_meta = json.loads(Path(str(median_out) + ".meta.json").read_text(encoding="utf-8"))
+        percentile_meta = json.loads(Path(str(percentile_out) + ".meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(median_meta["tool"], "noise_floor_estimate")
+        self.assertEqual(median_meta["method"], "median")
+        self.assertEqual(median_meta["percentile"], 50.0)
+        self.assertEqual(percentile_meta["percentile"], 25.0)
+        self.assertTrue(percentile_meta["keepdims"])
 
     def test_partial_track_links_peaks_across_frames(self) -> None:
         fs = 8000.0
@@ -1677,6 +1720,7 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("mean\t", output)
         self.assertIn("percentile\t", output)
         self.assertIn("snr_estimate\t", output)
+        self.assertIn("noise_floor_estimate\t", output)
         self.assertIn("array_head\t", output)
         self.assertIn("topk_rows\t", output)
         self.assertIn("write_array_literal\t", output)
