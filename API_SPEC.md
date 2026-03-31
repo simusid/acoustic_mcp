@@ -179,6 +179,25 @@ Notes:
 10. `clarity_c80`
 11. `drr`
 
+## 8.3 Proposed Image-Derived Spectrogram Interop (Not Yet Implemented)
+These tools are intended for cases where users only have a rendered spectrogram image
+exported from plotting software such as `matplotlib.pyplot` rather than the original
+numeric STFT/LOFAR matrix. They are explicitly approximate and should not be treated
+as equivalent to analysis of the original signal or original spectrogram tensor.
+
+1. `read_image`
+2. `crop_plot_region`
+3. `spectrogram_image_to_matrix`
+4. `calibrate_spectrogram_axes`
+5. `summarize_spectrogram_matrix`
+
+Optional follow-ons:
+6. `extract_colorbar_scale`
+7. `detect_plot_bbox`
+8. `resample_image_matrix`
+9. `binarize_spectrogram_image`
+10. `estimate_spectrogram_quality`
+
 ## 9) Per-Tool Contracts (P0)
 
 ### 9.1 `rfft`
@@ -516,6 +535,103 @@ Rules:
 - Return broadband RT60 plus optional banded values.
 - If dynamic range is insufficient, return warning and partial estimate.
 
+### 9.23 `read_image`
+Request:
+```json
+{
+  "in_ref": "file:///abs/path/spec.png",
+  "out_ref": "file:///abs/path/spec_image.npy",
+  "mode": "gray",
+  "dtype": "float32"
+}
+```
+Rules:
+- Supported inputs: `png|jpg|jpeg`.
+- `mode` enum: `gray|rgb`.
+- `gray` writes a 2D array shaped `(rows, cols)`.
+- `rgb` writes a 3D array shaped `(rows, cols, 3)`.
+- Pixel values are normalized to `[0, 1]`.
+- Metadata should include `height_px`, `width_px`, and `image_mode`.
+
+### 9.24 `crop_plot_region`
+Request:
+```json
+{
+  "image_ref": "file:///abs/path/spec_image.npy",
+  "out_ref": "file:///abs/path/spec_plot.npy",
+  "bbox": [120, 40, 980, 700],
+  "auto_detect": false
+}
+```
+Rules:
+- `bbox` order is `[left, top, right, bottom]` in pixel coordinates.
+- If `bbox` is omitted and `auto_detect=true`, implementation may attempt to detect the
+  dominant heatmap region, but V1 workflows should prefer explicit crop boxes.
+- Crop coordinates are clipped to image bounds.
+- Output preserves input dtype and color mode.
+
+### 9.25 `spectrogram_image_to_matrix`
+Request:
+```json
+{
+  "image_ref": "file:///abs/path/spec_plot.npy",
+  "out_ref": "file:///abs/path/spec_matrix.npy",
+  "colormap": "gray",
+  "invert": false,
+  "origin": "upper",
+  "value_scale": "normalized"
+}
+```
+Rules:
+- Converts a cropped image into a 2D spectrogram-like matrix suitable for existing
+  tools such as `spectral_peak_pick`, `line_detect`, and `tonal_track`.
+- `colormap` enum for V1: `gray|viridis|plasma|inferno|magma`.
+- `origin` enum: `upper|lower`.
+- `value_scale="normalized"` writes unitless intensity values in `[0, 1]`.
+- Metadata should mark `axis_freq=-2`, `axis_time=-1`, and retain image-origin info.
+
+### 9.26 `calibrate_spectrogram_axes`
+Request:
+```json
+{
+  "x_ref": "file:///abs/path/spec_matrix.npy",
+  "out_ref": "file:///abs/path/spec_matrix_cal.npy",
+  "t_min": 0.0,
+  "t_max": 30.0,
+  "f_min": 0.0,
+  "f_max": 5000.0,
+  "value_min": -120.0,
+  "value_max": 0.0,
+  "value_units": "dB"
+}
+```
+Rules:
+- Copies the matrix to `out_ref` and writes enriched axis/value metadata.
+- `t_max > t_min` and `f_max > f_min`.
+- If `value_min/value_max` are omitted, the matrix remains unitless normalized intensity.
+- V1 assumes axis limits are provided explicitly by the caller rather than inferred by OCR.
+
+### 9.27 `summarize_spectrogram_matrix`
+Request:
+```json
+{
+  "S_ref": "file:///abs/path/spec_matrix_cal.npy",
+  "out_ref": "file:///abs/path/spec_summary.md",
+  "axis_freq": -2,
+  "axis_time": -1,
+  "detect_lines": true,
+  "detect_peaks": true,
+  "track_tonals": true,
+  "max_peaks_per_frame": 5
+}
+```
+Rules:
+- Writes a text or markdown artifact summarizing dominant peaks, persistent lines,
+  tonal structure, and major caveats.
+- Intended as a convenience wrapper over existing spectrogram-analysis tools.
+- Response uses the standard text-artifact result shape from Section 4.4.
+- If image quality is low or JPEG artifacts are detected, return warnings.
+
 ## 10) Numeric Tolerances (Acceptance Tests)
 - `irfft(rfft(x))` max abs error <= `1e-6` for `float32`, `1e-12` for `float64`.
 - `istft(stft(x))` SNR >= `60 dB` for default Hann 75% overlap.
@@ -536,3 +652,4 @@ Rules:
 5. Levels/features
 6. Acoustic specialty tools (`gcc_phat`, `rt60`)
 7. P1 expansion
+8. Image-derived spectrogram interop (proposed; PNG first, JPG best-effort)

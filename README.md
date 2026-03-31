@@ -318,6 +318,32 @@ Code location:
 Notes:
 - MP3 read/write uses `ffmpeg` on `PATH` and is included as a convenience utility, not as a calibrated undersea-acoustics data format recommendation.
 
+## Proposed Spectrogram-Image Interop
+Users have requested the ability to analyze spectrograms that exist only as rendered
+plot images (for example `matplotlib.pyplot` exports to `png` or `jpg`). This is not
+implemented yet, but the intended direction is a thin image-to-array bridge that
+reuses the existing spectrogram-analysis tools rather than creating a separate image
+analytics stack.
+
+Proposed tools:
+- `read_image(in_ref, out_ref, mode="gray", dtype="float32")`
+- `crop_plot_region(image_ref, out_ref, bbox=None, auto_detect=False)`
+- `spectrogram_image_to_matrix(image_ref, out_ref, colormap="gray", invert=False, origin="upper", value_scale="normalized")`
+- `calibrate_spectrogram_axes(x_ref, out_ref, t_min, t_max, f_min, f_max, value_min=None, value_max=None, value_units=None)`
+- `summarize_spectrogram_matrix(S_ref, out_ref, axis_freq=-2, axis_time=-1, detect_lines=True, detect_peaks=True, track_tonals=True, max_peaks_per_frame=5)`
+
+Recommended workflow:
+1. Read the exported image.
+2. Crop to the plotted heatmap region.
+3. Convert the cropped image into a 2D matrix.
+4. Attach explicit time/frequency limits.
+5. Reuse existing tools such as `spectral_peak_pick`, `line_detect`, and `tonal_track`.
+
+Important limitations:
+- This path is approximate because the original spectrogram values, metadata, and dynamic range may be lost in the image export.
+- `png` should be treated as the preferred input; `jpg` should be best-effort only because compression artifacts can create false lines and blur narrowband content.
+- V1 should prefer manual crop boxes and manually supplied axis limits over OCR-heavy automation.
+
 Run the local tests:
 
 ```bash
