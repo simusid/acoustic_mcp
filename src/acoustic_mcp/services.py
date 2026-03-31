@@ -4621,16 +4621,15 @@ def chorus_detect(
         if band_plane.shape[0] == 0:
             raise ToolError("E_PARAM_RANGE", "No frequency bins remain after band selection", {})
 
-        level_rel = np.empty_like(band_plane, dtype=np.float64)
+        active = np.zeros_like(band_plane, dtype=bool)
         for time_index in range(band_plane.shape[1]):
             frame = band_plane[:, time_index]
-            frame_max = float(np.max(frame))
-            if np.min(frame) >= 0.0 and frame_max > 0.0:
-                level_rel[:, time_index] = 20.0 * np.log10(np.maximum(frame, np.finfo(np.float64).tiny) / frame_max)
+            frame_median = float(np.median(frame))
+            if np.min(frame) >= 0.0:
+                threshold = max(frame_median * 3.0, frame_median + np.finfo(np.float64).tiny)
+                active[:, time_index] = frame >= threshold
             else:
-                level_rel[:, time_index] = frame - frame_max
-
-        active = level_rel >= -12.0
+                active[:, time_index] = frame >= (frame_median + 6.0)
         occupancy = np.mean(active, axis=0)
         time_step_s = _spectral_time_step_s(meta, fs_val) or 1.0
         min_frames = max(1, int(np.ceil(min_duration_s_v / time_step_s)))
