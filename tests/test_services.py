@@ -560,6 +560,36 @@ class ServiceTests(unittest.TestCase):
         meta = json.loads(Path(str(peaks_path) + ".meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["columns"], ["time_index", "bin_index", "freq_hz", "value_linear", "level_db_rel_frame"])
 
+    def test_spectral_peak_pick_uses_calibrated_freq_range_without_fs(self) -> None:
+        S = np.full((7, 2), 0.01, dtype=np.float64)
+        S[1, 0] = 8.0
+        S[4, 0] = 5.0
+        S[3, 1] = 7.0
+
+        S_path = self.tmp_path / "S_peaks_cal.npy"
+        peaks_path = self.tmp_path / "peaks_cal.npy"
+        np.save(S_path, S)
+        write_meta(
+            S_path,
+            fs=None,
+            axis_time=-1,
+            units="power",
+            freq_range_hz=[1200.0, 2400.0],
+            time_range_s=[5.0, 5.5],
+        )
+
+        result = spectral_peak_pick(
+            S_ref=to_uri(S_path),
+            out_ref=to_uri(peaks_path),
+            threshold_db=-12.0,
+            max_peaks=2,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 3)
+
+        peaks = np.load(peaks_path)
+        self.assertTrue(np.allclose(peaks[:, 2], np.array([1400.0, 2000.0, 1800.0])))
+
     def test_noise_floor_estimate_supports_median_and_percentile_modes(self) -> None:
         x = np.array(
             [
@@ -852,6 +882,38 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(sweep_table.shape, (1, 12))
         self.assertEqual(float(sweep_table[0, 9]), 1.0)
 
+    def test_whistle_track_uses_calibrated_axes_without_fs(self) -> None:
+        S = np.full((6, 4), 0.01, dtype=np.float64)
+        for time_index, bin_index in enumerate([1, 2, 3, 4]):
+            S[bin_index, time_index] = 12.0
+
+        S_path = self.tmp_path / "S_whistle_cal.npy"
+        whistle_path = self.tmp_path / "whistle_cal.npy"
+        np.save(S_path, S)
+        write_meta(
+            S_path,
+            fs=None,
+            axis_time=-1,
+            units="power",
+            freq_range_hz=[900.0, 1500.0],
+            time_range_s=[10.0, 10.3],
+        )
+
+        result = whistle_track(
+            S_ref=to_uri(S_path),
+            out_ref=to_uri(whistle_path),
+            min_duration_s=0.25,
+            min_bandwidth_hz=200.0,
+            max_gap_s=0.15,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 1)
+
+        whistle_table = np.load(whistle_path)
+        self.assertAlmostEqual(float(whistle_table[0, 4]), 0.4, places=6)
+        self.assertAlmostEqual(float(whistle_table[0, 5]), 1020.0, places=6)
+        self.assertAlmostEqual(float(whistle_table[0, 6]), 1380.0, places=6)
+
     def test_transient_call_segment_detects_two_bursts(self) -> None:
         fs = 4000.0
         t = np.arange(0, 2.0, 1.0 / fs, dtype=np.float64)
@@ -1050,6 +1112,33 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(np.allclose(groups[:, 2], 200.0))
         self.assertEqual(groups[:, 3].tolist(), [1.0, 2.0, 3.0, 4.0])
 
+    def test_harmonic_grouping_uses_calibrated_freq_range_without_fs(self) -> None:
+        S = np.full((8, 1), 0.01, dtype=np.float64)
+        S[1, 0] = 8.0
+        S[3, 0] = 6.0
+        S[5, 0] = 4.0
+        S[7, 0] = 2.5
+
+        S_path = self.tmp_path / "S_harmonics_cal.npy"
+        groups_path = self.tmp_path / "groups_cal.npy"
+        np.save(S_path, S)
+        write_meta(
+            S_path,
+            fs=None,
+            axis_time=-1,
+            units="power",
+            freq_range_hz=[100.0, 800.0],
+            time_range_s=[0.0, 0.0],
+        )
+
+        result = harmonic_grouping(S_ref=to_uri(S_path), out_ref=to_uri(groups_path), tolerance_cents=25.0)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["group_count"], 1)
+
+        groups = np.load(groups_path)
+        self.assertTrue(np.allclose(groups[:, 2], 200.0))
+        self.assertEqual(groups[:, 3].tolist(), [1.0, 2.0, 3.0, 4.0])
+
     def test_tonal_track_links_single_tonal_path(self) -> None:
         fs = 8000.0
         S = np.full((17, 4), 0.01, dtype=np.float64)
@@ -1208,6 +1297,31 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(lines[0, 1:4].tolist(), [0.0, 3.0, 4.0])
         self.assertAlmostEqual(float(lines[0, 4]), 1250.0)
         self.assertAlmostEqual(float(lines[0, 5]), 1500.0)
+
+    def test_line_detect_uses_calibrated_freq_range_without_fs(self) -> None:
+        S = np.full((8, 4), 0.01, dtype=np.float64)
+        for time_index, bin_index in enumerate([2, 3, 4, 3]):
+            S[bin_index, time_index] = 9.0
+
+        S_path = self.tmp_path / "S_line_cal.npy"
+        lines_path = self.tmp_path / "lines_cal.npy"
+        np.save(S_path, S)
+        write_meta(
+            S_path,
+            fs=None,
+            axis_time=-1,
+            units="power",
+            freq_range_hz=[1000.0, 1700.0],
+            time_range_s=[20.0, 20.3],
+        )
+
+        result = line_detect(S_ref=to_uri(S_path), out_ref=to_uri(lines_path), method="hough")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 1)
+
+        lines = np.load(lines_path)
+        self.assertAlmostEqual(float(lines[0, 4]), 1200.0)
+        self.assertAlmostEqual(float(lines[0, 5]), 1300.0)
 
     def test_line_detect_accepts_detection_mask(self) -> None:
         fs = 8000.0

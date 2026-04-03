@@ -605,7 +605,8 @@ Request:
 ```
 Rules:
 - Converts a cropped image into a 2D spectrogram-like matrix suitable for existing
-  tools such as `spectral_peak_pick`, `line_detect`, and `tonal_track`.
+  tools such as `spectral_peak_pick`, `line_detect`, `tonal_track`,
+  `harmonic_grouping`, and `whistle_track`.
 - `colormap` enum for V1: `gray|viridis|plasma|inferno|magma`.
 - `origin` enum: `upper|lower`.
 - `value_scale="normalized"` writes unitless intensity values in `[0, 1]`.
@@ -631,6 +632,8 @@ Rules:
 - `t_max > t_min` and `f_max > f_min`.
 - If `value_min/value_max` are omitted, the matrix remains unitless normalized intensity.
 - V1 assumes axis limits are provided explicitly by the caller rather than inferred by OCR.
+- Frequency-aware spectrogram analyzers should prefer calibrated `freq_range_hz`
+  and `time_range_s` metadata over FFT-derived bin spacing when present.
 
 ### 9.27 `summarize_spectrogram_matrix`
 Request:

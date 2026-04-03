@@ -155,16 +155,16 @@ These are not yet implemented, but they are high-priority placeholders for a mor
 ### 10) Tonal, LOFAR, and DEMON Analysis
 - `lofar_spectrogram(x_ref, out_ref, fs, frame_len, hop_len, n_fft=None, averaging=None)`
 - `demon_demodulate(x_ref, out_ref, fs, band_ref=None, envelope_method="hilbert")`
-- `spectral_peak_pick(S_ref, out_ref, fs, axis_freq=-2, axis_time=-1, threshold_db=None, max_peaks=None)`
+- `spectral_peak_pick(S_ref, out_ref, fs=None, axis_freq=-2, axis_time=-1, threshold_db=None, max_peaks=None)`
 - `cepstrum(x_ref, out_ref, axis=-1, mode="real")`
 - `modulation_spectrum(x_ref, out_ref, fs, band_ref=None, envelope_method="hilbert", nperseg=None, noverlap=None)`
-- `sideband_detect(S_ref, out_ref, fs, axis_freq=-2, axis_time=-1, carrier_ref=None, spacing_hz=None, tolerance_hz=1.0)`
-- `partial_track(S_ref, out_ref, fs, axis_freq=-2, axis_time=-1, method="peak_link")`
-- `harmonic_grouping(S_ref, out_ref, fs, axis_freq=-2, tolerance_cents=50.0)`
+- `sideband_detect(S_ref, out_ref, fs=None, axis_freq=-2, axis_time=-1, carrier_ref=None, spacing_hz=None, tolerance_hz=1.0)`
+- `partial_track(S_ref, out_ref, fs=None, axis_freq=-2, axis_time=-1, method="peak_link")`
+- `harmonic_grouping(S_ref, out_ref, fs=None, axis_freq=-2, tolerance_cents=50.0)`
 - `inharmonic_series_fit(peaks_ref, out_ref, model="affine", max_order=None, tolerance_hz=1.0)`
 - `intermodulation_detect(peaks_ref, out_ref, max_order=3, tolerance_hz=1.0)`
 - `order_track(x_ref, out_ref, fs, shaft_rate_ref=None, rpm_ref=None, frame_len=None, hop_len=None)`
-- `tonal_track(S_ref, out_ref, fs, axis_freq=-2, axis_time=-1, method="peak_link")`
+- `tonal_track(S_ref, out_ref, fs=None, axis_freq=-2, axis_time=-1, method="peak_link")`
 - `bispectrum(x_ref, out_ref, fs, nperseg, noverlap=None, window="hann")`
 - `bicoherence(x_ref, out_ref, fs, nperseg, noverlap=None, window="hann")`
 
@@ -323,14 +323,13 @@ Code location:
 Notes:
 - MP3 read/write uses `ffmpeg` on `PATH` and is included as a convenience utility, not as a calibrated undersea-acoustics data format recommendation.
 
-## Proposed Spectrogram-Image Interop
-Users have requested the ability to analyze spectrograms that exist only as rendered
-plot images (for example `matplotlib.pyplot` exports to `png` or `jpg`). This is not
-implemented yet, but the intended direction is a thin image-to-array bridge that
-reuses the existing spectrogram-analysis tools rather than creating a separate image
-analytics stack.
+## Spectrogram-Image Interop
+Users can analyze spectrograms that exist only as rendered plot images (for example
+`matplotlib.pyplot` exports to `png` or `jpg`) through a thin image-to-array bridge
+that reuses the existing spectrogram-analysis tools rather than creating a separate
+image analytics stack.
 
-Proposed tools:
+Tools:
 - `read_image(in_ref, out_ref, mode="gray", dtype="float32")`
 - `crop_plot_region(image_ref, out_ref, bbox=None, auto_detect=False)`
 - `spectrogram_image_to_matrix(image_ref, out_ref, colormap="gray", invert=False, origin="upper", value_scale="normalized")`
@@ -342,7 +341,11 @@ Recommended workflow:
 2. Crop to the plotted heatmap region.
 3. Convert the cropped image into a 2D matrix.
 4. Attach explicit time/frequency limits.
-5. Reuse existing tools such as `spectral_peak_pick`, `line_detect`, and `tonal_track`.
+5. Reuse existing tools such as `spectral_peak_pick`, `line_detect`, `tonal_track`, `harmonic_grouping`, and `whistle_track`.
+
+Calibration-aware note:
+- When `freq_range_hz` and `time_range_s` metadata are attached, spectrogram analyzers prefer those calibrated axes over FFT-derived bin spacing.
+- For calibrated spectrogram matrices, explicit `fs` is optional for tools such as `spectral_peak_pick`, `partial_track`, `tonal_track`, `sideband_detect`, `harmonic_grouping`, `whistle_track`, `fm_sweep_detect`, and `chorus_detect`.
 
 Important limitations:
 - This path is approximate because the original spectrogram values, metadata, and dynamic range may be lost in the image export.

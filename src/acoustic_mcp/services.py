@@ -245,7 +245,13 @@ def _colormap_lut(name: str) -> np.ndarray:
     return rgba[:, :3]
 
 
-def _freq_grid_from_meta(meta: dict[str, Any], n_bins: int) -> np.ndarray:
+def _freq_grid_from_meta(
+    meta: dict[str, Any],
+    n_bins: int,
+    *,
+    fs: float | None = None,
+    require_hz: bool = False,
+) -> np.ndarray:
     freq_range = meta.get("freq_range_hz")
     if isinstance(freq_range, list) and len(freq_range) == 2:
         f_min = float(freq_range[0])
@@ -253,9 +259,15 @@ def _freq_grid_from_meta(meta: dict[str, Any], n_bins: int) -> np.ndarray:
         if n_bins == 1:
             return np.asarray([f_min], dtype=np.float64)
         return np.linspace(f_min, f_max, n_bins, dtype=np.float64)
-    fs_val = meta.get("fs")
+    fs_val = meta.get("fs") if fs is None else fs
     if fs_val is not None:
         return _one_sided_freq_grid(n_bins, float(fs_val))
+    if require_hz:
+        raise ToolError(
+            "E_PARAM_MISSING",
+            "spectrogram frequency calibration is required (provide fs or freq_range_hz metadata)",
+            {},
+        )
     return np.arange(n_bins, dtype=np.float64)
 
 
@@ -271,6 +283,11 @@ def _time_grid_from_meta(meta: dict[str, Any], n_frames: int) -> np.ndarray:
     if time_step is not None:
         return np.arange(n_frames, dtype=np.float64) * float(time_step)
     return np.arange(n_frames, dtype=np.float64)
+
+
+def _meta_or_default(meta: dict[str, Any], key: str, default: Any) -> Any:
+    value = meta.get(key)
+    return default if value is None else value
 
 
 def _normalize_table_column(column: int, n_columns: int, name: str = "column") -> int:
@@ -2191,7 +2208,7 @@ def spectral_peak_pick(
     *,
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     threshold_db: float | None = None,
@@ -2199,11 +2216,11 @@ def spectral_peak_pick(
 ) -> dict[str, Any]:
     try:
         S, meta = load_array(S_ref, "S_ref")
-        fs_val = _resolve_fs(fs, {})
+        fs_val = None if fs is None else _resolve_fs(fs, {})
         max_peaks_i = None if max_peaks is None else _validate_positive_int("max_peaks", max_peaks, 1)
         S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
         mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
-        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        freqs_hz = _freq_grid_from_meta(meta, mag.shape[0], fs=fs_val, require_hz=True)
 
         rows: list[list[float]] = []
         for time_index in range(mag.shape[1]):
@@ -2220,7 +2237,7 @@ def spectral_peak_pick(
             array=table,
             out_ref=out_ref,
             tool="spectral_peak_pick",
-            fs=fs_val,
+            fs=_meta_or_default(meta, "fs", fs_val),
             axis_time=None,
             units="peak-table",
             channels=[],
@@ -2241,7 +2258,7 @@ def partial_track(
     *,
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     method: str = "peak_link",
@@ -2251,10 +2268,10 @@ def partial_track(
             raise ToolError("E_PARAM_RANGE", "method must be peak_link", {"method": method})
 
         S, meta = load_array(S_ref, "S_ref")
-        fs_val = _resolve_fs(fs, {})
+        fs_val = None if fs is None else _resolve_fs(fs, {})
         S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
         mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
-        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        freqs_hz = _freq_grid_from_meta(meta, mag.shape[0], fs=fs_val, require_hz=True)
         max_bin_step = max(1, int(np.ceil(mag.shape[0] / 64.0)))
 
         next_track_id = 0
@@ -2305,7 +2322,7 @@ def partial_track(
             array=table,
             out_ref=out_ref,
             tool="partial_track",
-            fs=fs_val,
+            fs=_meta_or_default(meta, "fs", fs_val),
             axis_time=None,
             units="track-table",
             channels=[],
@@ -2327,7 +2344,7 @@ def tonal_track(
     *,
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     method: str = "peak_link",
@@ -2337,10 +2354,10 @@ def tonal_track(
             raise ToolError("E_PARAM_RANGE", "method must be peak_link", {"method": method})
 
         S, meta = load_array(S_ref, "S_ref")
-        fs_val = _resolve_fs(fs, {})
+        fs_val = None if fs is None else _resolve_fs(fs, {})
         S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
         mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
-        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        freqs_hz = _freq_grid_from_meta(meta, mag.shape[0], fs=fs_val, require_hz=True)
         max_bin_step = max(1, int(np.ceil(mag.shape[0] / 96.0)))
 
         next_track_id = 0
@@ -2389,7 +2406,7 @@ def tonal_track(
             array=table,
             out_ref=out_ref,
             tool="tonal_track",
-            fs=fs_val,
+            fs=_meta_or_default(meta, "fs", fs_val),
             axis_time=None,
             units="tonal-track-table",
             channels=[],
@@ -2411,7 +2428,7 @@ def sideband_detect(
     *,
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     carrier_ref: str | None = None,
@@ -2420,7 +2437,7 @@ def sideband_detect(
 ) -> dict[str, Any]:
     try:
         S, meta = load_array(S_ref, "S_ref")
-        fs_val = _resolve_fs(fs, {})
+        fs_val = None if fs is None else _resolve_fs(fs, {})
         tolerance_hz_v = _validate_nonnegative_float("tolerance_hz", tolerance_hz)
         spacing_hz_v = None if spacing_hz is None else _validate_nonnegative_float("spacing_hz", spacing_hz)
         if spacing_hz_v is not None and spacing_hz_v <= 0.0:
@@ -2428,7 +2445,7 @@ def sideband_detect(
 
         S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
         mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
-        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        freqs_hz = _freq_grid_from_meta(meta, mag.shape[0], fs=fs_val, require_hz=True)
         carrier_freqs = None if carrier_ref is None else _carrier_frequencies_from_ref(carrier_ref)
 
         rows: list[list[float]] = []
@@ -2532,7 +2549,7 @@ def sideband_detect(
             array=table,
             out_ref=out_ref,
             tool="sideband_detect",
-            fs=fs_val,
+            fs=_meta_or_default(meta, "fs", fs_val),
             axis_time=None,
             units="sideband-table",
             channels=[],
@@ -2707,17 +2724,17 @@ def harmonic_grouping(
     *,
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     tolerance_cents: float = 50.0,
 ) -> dict[str, Any]:
     try:
         S, meta = load_array(S_ref, "S_ref")
-        fs_val = _resolve_fs(fs, {})
+        fs_val = None if fs is None else _resolve_fs(fs, {})
         tol_cents = _validate_nonnegative_float("tolerance_cents", tolerance_cents)
         S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=-1)
         mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
-        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
+        freqs_hz = _freq_grid_from_meta(meta, mag.shape[0], fs=fs_val, require_hz=True)
 
         next_group_id = 0
         rows: list[list[float]] = []
@@ -2792,7 +2809,7 @@ def harmonic_grouping(
             array=table,
             out_ref=out_ref,
             tool="harmonic_grouping",
-            fs=fs_val,
+            fs=_meta_or_default(meta, "fs", fs_val),
             axis_time=None,
             units="harmonic-group-table",
             channels=[],
@@ -3219,10 +3236,10 @@ def line_detect(
             raise ToolError("E_PARAM_RANGE", "method must be hough", {"method": method})
 
         S, meta = load_array(S_ref, "S_ref")
-        fs_val = _resolve_fs(None, meta)
+        fs_val = meta.get("fs")
         S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
         score_plane = np.abs(np.asarray(S_ft, dtype=np.complex128)) if np.iscomplexobj(S_ft) else np.asarray(S_ft, dtype=np.float64)
-        freqs_hz = _one_sided_freq_grid(score_plane.shape[0], fs_val)
+        freqs_hz = _freq_grid_from_meta(meta, score_plane.shape[0], require_hz=True)
         max_bin_step = max(1, int(np.ceil(score_plane.shape[0] / 96.0)))
 
         det_plane = None
@@ -4355,9 +4372,35 @@ def db_amplitude(*, x_ref: str, out_ref: str, ref: float = 1.0, amin: float = 1e
         return safe_error_payload(exc)
 
 
-def _spectral_time_step_s(meta: dict[str, Any], fs: float) -> float | None:
+def _spectral_time_step_s(meta: dict[str, Any], fs: float | None, n_frames: int | None = None) -> float | None:
+    time_step = meta.get("time_step_s")
+    if time_step is not None:
+        try:
+            time_step_f = float(time_step)
+        except Exception:
+            time_step_f = None
+        if time_step_f is not None and time_step_f >= 0.0:
+            return time_step_f
+
+    time_range = meta.get("time_range_s")
+    if n_frames is not None and isinstance(time_range, list) and len(time_range) == 2:
+        try:
+            t_min = float(time_range[0])
+            t_max = float(time_range[1])
+        except Exception:
+            t_min = None
+            t_max = None
+        if t_min is not None and t_max is not None and t_max >= t_min:
+            if n_frames <= 1:
+                return max(0.0, t_max - t_min)
+            return (t_max - t_min) / float(n_frames - 1)
+
     hop_len = meta.get("hop_len")
     if hop_len is None:
+        return None
+    if fs is None:
+        fs = meta.get("fs")
+    if fs is None:
         return None
     try:
         hop_len_i = int(hop_len)
@@ -4743,7 +4786,7 @@ def whistle_track(
     *,
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     min_duration_s: float = 0.1,
@@ -4752,15 +4795,15 @@ def whistle_track(
 ) -> dict[str, Any]:
     try:
         S, meta = load_array(S_ref, "S_ref")
-        fs_val = _resolve_fs(fs, {})
+        fs_val = None if fs is None else _resolve_fs(fs, {})
         min_duration_s_v = _validate_nonnegative_float("min_duration_s", min_duration_s)
         min_bandwidth_hz_v = _validate_nonnegative_float("min_bandwidth_hz", min_bandwidth_hz)
         max_gap_s_v = _validate_nonnegative_float("max_gap_s", max_gap_s)
         S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
         mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
-        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
-        freq_res_hz = freqs_hz[1] - freqs_hz[0] if freqs_hz.size > 1 else fs_val / 2.0
-        time_step_s = _spectral_time_step_s(meta, fs_val)
+        freqs_hz = _freq_grid_from_meta(meta, mag.shape[0], fs=fs_val, require_hz=True)
+        freq_res_hz = freqs_hz[1] - freqs_hz[0] if freqs_hz.size > 1 else 0.0
+        time_step_s = _spectral_time_step_s(meta, fs_val, mag.shape[1])
         max_gap_frames = max(1, int(np.ceil(max_gap_s_v / max(time_step_s or 1.0, np.finfo(np.float64).tiny))))
         max_bin_step = max(1, int(np.ceil(max(2.0 * freq_res_hz, min_bandwidth_hz_v / 6.0) / max(freq_res_hz, np.finfo(np.float64).tiny))))
 
@@ -4815,7 +4858,7 @@ def whistle_track(
             array=table,
             out_ref=out_ref,
             tool="whistle_track",
-            fs=fs_val,
+            fs=_meta_or_default(meta, "fs", fs_val),
             axis_time=None,
             units="whistle-contour-table",
             channels=[],
@@ -4851,7 +4894,7 @@ def fm_sweep_detect(
     *,
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     direction: str = "either",
@@ -4864,14 +4907,14 @@ def fm_sweep_detect(
             raise ToolError("E_PARAM_RANGE", "direction must be up|down|either", {"direction": direction})
 
         S, meta = load_array(S_ref, "S_ref")
-        fs_val = _resolve_fs(fs, {})
+        fs_val = None if fs is None else _resolve_fs(fs, {})
         min_duration_s_v = _validate_nonnegative_float("min_duration_s", min_duration_s)
         min_bandwidth_hz_v = _validate_nonnegative_float("min_bandwidth_hz", min_bandwidth_hz)
         S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
         mag = np.abs(np.asarray(S_ft, dtype=np.complex128 if np.iscomplexobj(S_ft) else np.float64))
-        freqs_hz = _one_sided_freq_grid(mag.shape[0], fs_val)
-        freq_res_hz = freqs_hz[1] - freqs_hz[0] if freqs_hz.size > 1 else fs_val / 2.0
-        time_step_s = _spectral_time_step_s(meta, fs_val) or 1.0
+        freqs_hz = _freq_grid_from_meta(meta, mag.shape[0], fs=fs_val, require_hz=True)
+        freq_res_hz = freqs_hz[1] - freqs_hz[0] if freqs_hz.size > 1 else 0.0
+        time_step_s = _spectral_time_step_s(meta, fs_val, mag.shape[1]) or 1.0
         contour_points = _linked_spectral_contours(
             mag,
             freqs_hz,
@@ -4935,7 +4978,7 @@ def fm_sweep_detect(
             array=table,
             out_ref=out_ref,
             tool="fm_sweep_detect",
-            fs=fs_val,
+            fs=_meta_or_default(meta, "fs", fs_val),
             axis_time=None,
             units="fm-sweep-table",
             channels=[],
@@ -5088,7 +5131,7 @@ def chorus_detect(
     *,
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     band_ref: str | None = None,
@@ -5102,11 +5145,14 @@ def chorus_detect(
         min_duration_s_v = _validate_nonnegative_float("min_duration_s", min_duration_s)
 
         S, meta = load_array(S_ref, "S_ref")
-        fs_val = _resolve_fs(fs, {})
+        fs_val = None if fs is None else _resolve_fs(fs, {})
         S_ft = _spectral_plane_2d(S, axis_freq=axis_freq, axis_time=axis_time)
         plane = np.abs(np.asarray(S_ft, dtype=np.complex128)) if np.iscomplexobj(S_ft) else np.asarray(S_ft, dtype=np.float64)
-        freqs_hz = _one_sided_freq_grid(plane.shape[0], fs_val)
-        band_mask, band_hz = _band_mask_from_ref(freqs_hz, band_ref, fs_val)
+        freqs_hz = _freq_grid_from_meta(meta, plane.shape[0], fs=fs_val, require_hz=True)
+        fs_for_band = _meta_or_default(meta, "fs", fs_val)
+        if band_ref is not None and fs_for_band is None:
+            raise ToolError("E_PARAM_MISSING", "band_ref requires fs metadata or an explicit fs argument", {})
+        band_mask, band_hz = _band_mask_from_ref(freqs_hz, band_ref, fs_for_band if fs_for_band is not None else float(np.max(freqs_hz) * 2.0))
         band_plane = plane[band_mask, :]
         if band_plane.shape[0] == 0:
             raise ToolError("E_PARAM_RANGE", "No frequency bins remain after band selection", {})
@@ -5121,7 +5167,7 @@ def chorus_detect(
             else:
                 active[:, time_index] = frame >= (frame_median + 6.0)
         occupancy = np.mean(active, axis=0)
-        time_step_s = _spectral_time_step_s(meta, fs_val) or 1.0
+        time_step_s = _spectral_time_step_s(meta, fs_val, plane.shape[1]) or 1.0
         min_frames = max(1, int(np.ceil(min_duration_s_v / time_step_s)))
 
         rows: list[list[float]] = []
@@ -5177,7 +5223,7 @@ def chorus_detect(
             array=table,
             out_ref=out_ref,
             tool="chorus_detect",
-            fs=fs_val,
+            fs=_meta_or_default(meta, "fs", fs_val),
             axis_time=None,
             units="chorus-interval-table",
             channels=[],

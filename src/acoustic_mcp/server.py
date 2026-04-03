@@ -482,7 +482,7 @@ def tool_coherence(
 def tool_spectral_peak_pick(
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     threshold_db: float | None = None,
@@ -504,7 +504,7 @@ def tool_spectral_peak_pick(
 def tool_partial_track(
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     method: str = "peak_link",
@@ -524,7 +524,7 @@ def tool_partial_track(
 def tool_sideband_detect(
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     carrier_ref: str | None = None,
@@ -636,7 +636,7 @@ def tool_pulse_train_detect(
 def tool_whistle_track(
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     min_duration_s: float = 0.1,
@@ -660,7 +660,7 @@ def tool_whistle_track(
 def tool_fm_sweep_detect(
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     direction: str = "either",
@@ -708,7 +708,7 @@ def tool_transient_call_segment(
 def tool_chorus_detect(
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     band_ref: str | None = None,
@@ -780,7 +780,7 @@ def tool_bioacoustic_class_summary(
 def tool_harmonic_grouping(
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     tolerance_cents: float = 50.0,
 ) -> dict:
@@ -832,7 +832,7 @@ def tool_intermodulation_detect(
 def tool_tonal_track(
     S_ref: str,
     out_ref: str,
-    fs: float,
+    fs: float | None = None,
     axis_freq: int = -2,
     axis_time: int = -1,
     method: str = "peak_link",

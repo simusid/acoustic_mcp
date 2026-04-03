@@ -1,0 +1,2 @@
+[console_scripts]
+acoustic-mcp = acoustic_mcp.server:main
