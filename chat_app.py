@@ -319,10 +319,10 @@ def _openai_max_retries() -> int:
     return retries
 
 
-def _get_client_and_model() -> tuple[OpenAI, str]:
+def _get_client_and_model(model_override: str | None = None) -> tuple[OpenAI, str]:
     api_key = _required_env("OPENAI_API_KEY")
     base_url = _required_env("OPENAI_BASE_URL")
-    model = _required_env("OPENAI_MODEL")
+    model = model_override or _required_env("OPENAI_MODEL")
     timeout = _openai_timeout()
     max_retries = _openai_max_retries()
     client = OpenAI(
@@ -793,6 +793,7 @@ def reset() -> Any:
 def chat() -> Any:
     payload = request.get_json(silent=True) or {}
     user_message = str(payload.get("message", "")).strip()
+    requested_model = str(payload.get("model", "")).strip() or None
     if not user_message:
         return jsonify({"error": "message is required"}), 400
 
@@ -801,7 +802,7 @@ def chat() -> Any:
 
     tool_text_outputs: list[str] = []
     try:
-        client, model = _get_client_and_model()
+        client, model = _get_client_and_model(model_override=requested_model)
         configured_tool_mode = os.getenv("OPENAI_TOOL_MODE", "auto").strip().lower()
         if configured_tool_mode not in {"auto", "mcp", "function"}:
             raise RuntimeError("OPENAI_TOOL_MODE must be one of: auto, mcp, function")

@@ -51,6 +51,54 @@ class ChatAppTests(unittest.TestCase):
         self.assertEqual(payload["reply"], "Completed analysis")
         self.assertIsNone(payload["response_id"])
 
+    def test_get_client_and_model_prefers_request_override_without_mutating_environment(self) -> None:
+        with patch.dict(
+            chat_app.os.environ,
+            {
+                "OPENAI_API_KEY": "test-key",
+                "OPENAI_BASE_URL": "http://localhost:1234/v1",
+                "OPENAI_MODEL": "gpt-env",
+            },
+            clear=False,
+        ):
+            with patch.object(chat_app, "OpenAI", return_value=object()) as mock_openai:
+                client, model = chat_app._get_client_and_model(model_override="gpt-override")
+            self.assertEqual(chat_app.os.environ["OPENAI_MODEL"], "gpt-env")
+
+        self.assertEqual(model, "gpt-override")
+        self.assertIsNotNone(client)
+        mock_openai.assert_called_once()
+
+    def test_chat_route_model_override_flows_through_function_tool_processing(self) -> None:
+        final_response = SimpleNamespace(output_text="Override reply", output=[], id="resp_123")
+
+        with patch.dict(
+            chat_app.os.environ,
+            {
+                "OPENAI_MODEL": "gpt-env",
+                "OPENAI_TOOL_MODE": "function",
+            },
+            clear=False,
+        ):
+            with patch.object(chat_app, "_get_client_and_model", return_value=(object(), "gpt-request")) as mock_get:
+                with patch.object(
+                    chat_app,
+                    "_chat_with_function_bridge",
+                    return_value=(final_response, []),
+                ) as mock_function_bridge:
+                    with chat_app.app.test_client() as client:
+                        result = client.post(
+                            "/chat",
+                            json={"message": "Analyze this file", "model": "gpt-request"},
+                        )
+                    self.assertEqual(chat_app.os.environ["OPENAI_MODEL"], "gpt-env")
+
+        self.assertEqual(result.status_code, 200)
+        payload = result.get_json()
+        self.assertEqual(payload["reply"], "Override reply")
+        mock_get.assert_called_once_with(model_override="gpt-request")
+        self.assertEqual(mock_function_bridge.call_args.args[1], "gpt-request")
+
     def test_mcp_tool_uses_discovered_tool_catalog(self) -> None:
         discovered = [{"name": "wav_sample_rate"}, {"name": "lofar_spectrogram"}, {"name": "cfar_detect"}]
 
