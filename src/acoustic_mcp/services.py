@@ -4541,6 +4541,642 @@ def _linked_spectral_contours(
     return completed
 
 
+RINGDOWN_PING_COLUMNS = [
+    "event_id",
+    "channel_index",
+    "start_sample",
+    "end_sample",
+    "peak_sample",
+    "start_time_s",
+    "end_time_s",
+    "peak_time_s",
+    "duration_ms",
+    "center_freq_hz",
+    "bandwidth_hz",
+    "peak_envelope",
+    "snr_db",
+    "decay_tau_ms",
+    "decay_r2",
+]
+
+
+SOI_CLUSTER_COLUMNS = [
+    "cluster_id",
+    "channel_index",
+    "start_time_s",
+    "end_time_s",
+    "duration_s",
+    "event_count",
+    "density_per_10s",
+    "mean_ipi_s",
+    "ipi_cv",
+    "gap_in_range_ratio",
+    "freq_low_hz",
+    "freq_high_hz",
+    "freq_span_hz",
+    "in_band_ratio",
+    "narrowband_ratio",
+    "hop_ratio",
+    "score",
+    "is_match",
+]
+
+
+def _resolve_search_band_hz(
+    band_hz: list[float] | tuple[float, float] | np.ndarray | None,
+    *,
+    fs: float,
+    field_name: str = "band_hz",
+) -> tuple[float, float]:
+    nyquist = fs / 2.0
+    if band_hz is None:
+        high_default = min(8000.0, nyquist - max(25.0, 0.01 * fs))
+        low_default = 3000.0
+        if high_default <= low_default:
+            raise ToolError(
+                "E_PARAM_RANGE",
+                "default 3-8 kHz search band does not fit below Nyquist; provide band_hz explicitly or use a higher fs",
+                {"fs": fs, "nyquist_hz": nyquist},
+            )
+        values = [low_default, high_default]
+    else:
+        values = _coerce_float_sequence(field_name, band_hz)
+
+    if len(values) != 2:
+        raise ToolError("E_PARAM_RANGE", f"{field_name} must contain [low_hz, high_hz]", {field_name: values})
+
+    low_hz, high_hz = sorted(float(value) for value in values)
+    if low_hz <= 0.0 or high_hz >= nyquist or low_hz >= high_hz:
+        raise ToolError(
+            "E_PARAM_RANGE",
+            f"{field_name} must satisfy 0 < low < high < fs/2",
+            {field_name: [low_hz, high_hz], "fs": fs},
+        )
+    return low_hz, high_hz
+
+
+def _occupied_bandwidth_hz(power: np.ndarray, freqs_hz: np.ndarray, peak_index: int) -> float:
+    if power.size == 0 or freqs_hz.size == 0:
+        return 0.0
+    peak_power = float(power[peak_index])
+    if peak_power <= 0.0:
+        return 0.0
+    # Use the half-power neighborhood around the dominant line so short ringdowns
+    # are judged by their tonal core rather than by zero-padding skirts.
+    active = power >= (peak_power * 0.5)
+    left = int(peak_index)
+    right = int(peak_index)
+    while left > 0 and bool(active[left - 1]):
+        left -= 1
+    while right + 1 < power.size and bool(active[right + 1]):
+        right += 1
+    return float(freqs_hz[right] - freqs_hz[left])
+
+
+def _fit_decay_tail(envelope: np.ndarray, fs: float) -> tuple[float, float]:
+    env = np.asarray(envelope, dtype=np.float64)
+    if env.size < 4:
+        return float("nan"), 0.0
+
+    peak_index = int(np.argmax(env))
+    tail = env[peak_index:]
+    if tail.size < 4 or float(tail[0]) <= 0.0:
+        return float("nan"), 0.0
+
+    floor = max(float(np.median(tail[-max(4, tail.size // 3) :])), np.finfo(np.float64).tiny)
+    cutoff = max(0.12 * float(tail[0]), floor * 1.5)
+    fit_len = 0
+    while fit_len < tail.size and float(tail[fit_len]) >= cutoff:
+        fit_len += 1
+    fit_len = max(4, fit_len)
+    if fit_len > tail.size:
+        fit_len = tail.size
+    tail_fit = tail[:fit_len]
+    if tail_fit.size < 4 or np.any(tail_fit <= 0.0):
+        return float("nan"), 0.0
+
+    t = np.arange(tail_fit.size, dtype=np.float64) / fs
+    y = np.log(tail_fit)
+    slope, intercept = np.polyfit(t, y, 1)
+    if not np.isfinite(slope) or slope >= 0.0:
+        return float("nan"), 0.0
+
+    predicted = (slope * t) + intercept
+    ss_res = float(np.sum(np.square(y - predicted)))
+    ss_tot = float(np.sum(np.square(y - np.mean(y))))
+    r2 = 1.0 - (ss_res / max(ss_tot, np.finfo(np.float64).tiny))
+    tau_ms = -1000.0 / slope
+    return float(tau_ms), float(max(0.0, min(1.0, r2)))
+
+
+def _bounded_score(value: float, good_lo: float, good_hi: float, zero_lo: float, zero_hi: float) -> float:
+    if zero_lo >= good_lo or zero_hi <= good_hi:
+        raise ToolError(
+            "E_INTERNAL",
+            "bounded score configuration is invalid",
+            {
+                "value": value,
+                "good_lo": good_lo,
+                "good_hi": good_hi,
+                "zero_lo": zero_lo,
+                "zero_hi": zero_hi,
+            },
+        )
+    if good_lo <= value <= good_hi:
+        return 1.0
+    if value < good_lo:
+        if value <= zero_lo:
+            return 0.0
+        return float((value - zero_lo) / (good_lo - zero_lo))
+    if value >= zero_hi:
+        return 0.0
+    return float((zero_hi - value) / (zero_hi - good_hi))
+
+
+def _ringdown_ping_detect_core(
+    x: np.ndarray,
+    *,
+    fs: float,
+    axis_time: int,
+    band_hz: list[float] | tuple[float, float] | np.ndarray | None,
+    threshold_db: float | None,
+    min_duration_ms: float,
+    max_duration_ms: float,
+    refractory_ms: float,
+    max_bandwidth_hz: float,
+    min_decay_r2: float,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    axis_time_n = _normalize_axis(axis_time, x.ndim)
+    x_time_last = np.moveaxis(np.asarray(x, dtype=np.float64), axis_time_n, -1)
+    x_rows = x_time_last.reshape(-1, x_time_last.shape[-1])
+
+    low_hz, high_hz = _resolve_search_band_hz(band_hz, fs=fs)
+    min_duration_samples = max(1, int(round(_validate_nonnegative_float("min_duration_ms", min_duration_ms) * fs / 1000.0)))
+    max_duration_samples = max(
+        min_duration_samples,
+        int(round(_validate_nonnegative_float("max_duration_ms", max_duration_ms) * fs / 1000.0)),
+    )
+    refractory_samples = max(1, int(round(_validate_nonnegative_float("refractory_ms", refractory_ms) * fs / 1000.0)))
+    max_bandwidth_hz_v = _validate_nonnegative_float("max_bandwidth_hz", max_bandwidth_hz)
+    min_decay_r2_v = float(min_decay_r2)
+    if not (0.0 <= min_decay_r2_v <= 1.0):
+        raise ToolError("E_PARAM_RANGE", "min_decay_r2 must lie in [0, 1]", {"min_decay_r2": min_decay_r2})
+
+    sos = spsig.butter(4, [low_hz, high_hz], btype="bandpass", fs=fs, output="sos")
+    filtered_rows = spsig.sosfiltfilt(sos, x_rows, axis=-1)
+    envelope_rows = np.abs(spsig.hilbert(filtered_rows, axis=-1))
+
+    rows: list[list[float]] = []
+    thresholds_used: list[float] = []
+    event_id = 0
+    for channel_index, (row, env) in enumerate(zip(filtered_rows, envelope_rows, strict=True)):
+        threshold, noise_floor, threshold_db_rel = _peak_threshold_from_signal(env, threshold_db)
+        thresholds_used.append(float(threshold))
+        prominence = max(noise_floor, np.finfo(np.float64).tiny)
+        peaks, properties = spsig.find_peaks(env, height=threshold, distance=refractory_samples, prominence=prominence)
+        if peaks.size == 0:
+            continue
+
+        for peak_sample, peak_envelope in zip(peaks.tolist(), properties["peak_heights"].tolist(), strict=True):
+            boundary_level = max((0.2 * float(peak_envelope)), (1.5 * noise_floor), np.finfo(np.float64).tiny)
+            start_sample = int(peak_sample)
+            end_sample = int(peak_sample)
+            while start_sample > 0 and float(env[start_sample]) > boundary_level:
+                start_sample -= 1
+            while end_sample + 1 < env.shape[-1] and float(env[end_sample]) > boundary_level:
+                end_sample += 1
+            if float(env[start_sample]) <= boundary_level and start_sample < int(peak_sample):
+                start_sample += 1
+            duration_samples = max(1, end_sample - start_sample + 1)
+            if duration_samples < min_duration_samples or duration_samples > max_duration_samples:
+                continue
+
+            segment = row[start_sample : end_sample + 1]
+            segment_env = env[start_sample : end_sample + 1]
+            if segment.size < 3:
+                continue
+            window = np.hanning(segment.size) if segment.size > 1 else np.ones(segment.size, dtype=np.float64)
+            n_fft = max(256, 1 << int(math.ceil(math.log2(max(segment.size * 8, 8)))))
+            spectrum = np.abs(np.fft.rfft(segment * window, n=n_fft))
+            freqs_hz = np.fft.rfftfreq(n_fft, d=1.0 / fs)
+            band_mask = (freqs_hz >= low_hz) & (freqs_hz <= high_hz)
+            if not np.any(band_mask):
+                continue
+            band_spectrum = spectrum[band_mask]
+            band_freqs = freqs_hz[band_mask]
+            peak_index = int(np.argmax(band_spectrum))
+            power = np.square(band_spectrum)
+            center_freq_hz = float(band_freqs[peak_index])
+            bandwidth_hz = _occupied_bandwidth_hz(power, band_freqs, peak_index)
+            if bandwidth_hz > max_bandwidth_hz_v:
+                continue
+
+            decay_tau_ms, decay_r2 = _fit_decay_tail(segment_env, fs)
+            if decay_r2 < min_decay_r2_v:
+                continue
+
+            snr_db = 20.0 * np.log10(max(float(peak_envelope), np.finfo(np.float64).tiny) / max(noise_floor, np.finfo(np.float64).tiny))
+            rows.append(
+                [
+                    float(event_id),
+                    float(channel_index),
+                    float(start_sample),
+                    float(end_sample),
+                    float(peak_sample),
+                    start_sample / fs,
+                    end_sample / fs,
+                    peak_sample / fs,
+                    (1000.0 * duration_samples) / fs,
+                    center_freq_hz,
+                    bandwidth_hz,
+                    float(peak_envelope),
+                    float(snr_db),
+                    float(decay_tau_ms),
+                    float(decay_r2),
+                ]
+            )
+            event_id += 1
+
+    table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, len(RINGDOWN_PING_COLUMNS)), dtype=np.float64)
+    return table, {
+        "columns": list(RINGDOWN_PING_COLUMNS),
+        "band_hz": [low_hz, high_hz],
+        "min_duration_ms": float(min_duration_ms),
+        "max_duration_ms": float(max_duration_ms),
+        "refractory_ms": float(refractory_ms),
+        "max_bandwidth_hz": max_bandwidth_hz_v,
+        "threshold_db": threshold_db,
+        "thresholds_used": thresholds_used,
+        "min_decay_r2": min_decay_r2_v,
+    }
+
+
+def ringdown_ping_detect(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_hz: list[float] | None = None,
+    threshold_db: float | None = None,
+    min_duration_ms: float = 3.0,
+    max_duration_ms: float = 15.0,
+    refractory_ms: float = 40.0,
+    max_bandwidth_hz: float = 500.0,
+    min_decay_r2: float = 0.2,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "ringdown_ping_detect input must be real-valued", {"dtype": str(x.dtype)})
+
+        fs_val = _resolve_fs(fs, meta)
+        axis_time = -1 if meta.get("axis_time", -1) is None else _normalize_axis(meta.get("axis_time", -1), x.ndim)
+        table, extra_meta = _ringdown_ping_detect_core(
+            x,
+            fs=fs_val,
+            axis_time=axis_time,
+            band_hz=band_hz,
+            threshold_db=threshold_db,
+            min_duration_ms=min_duration_ms,
+            max_duration_ms=max_duration_ms,
+            refractory_ms=refractory_ms,
+            max_bandwidth_hz=max_bandwidth_hz,
+            min_decay_r2=min_decay_r2,
+        )
+        payload = write_array_result(
+            array=table,
+            out_ref=out_ref,
+            tool="ringdown_ping_detect",
+            fs=fs_val,
+            axis_time=None,
+            units="ringdown-ping-table",
+            channels=[],
+            extra_meta=extra_meta,
+        )
+        payload["count"] = int(table.shape[0])
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def soi_detect(
+    *,
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_hz: list[float] | None = None,
+    threshold_db: float | None = None,
+    min_duration_ms: float = 3.0,
+    max_duration_ms: float = 15.0,
+    refractory_ms: float = 40.0,
+    max_bandwidth_hz: float = 500.0,
+    min_decay_r2: float = 0.2,
+    cluster_gap_s: float = 0.75,
+    gap_range_s: list[float] | None = None,
+    min_cluster_duration_s: float = 10.0,
+    max_cluster_duration_s: float = 20.0,
+    density_range_per_10s: list[float] | None = None,
+    min_events: int = 20,
+    min_hop_hz: float = 150.0,
+    score_threshold: float = 0.6,
+) -> dict[str, Any]:
+    try:
+        x, meta = load_array(x_ref, "x_ref")
+        if np.iscomplexobj(x):
+            raise ToolError("E_DTYPE_UNSUPPORTED", "soi_detect input must be real-valued", {"dtype": str(x.dtype)})
+
+        fs_val = _resolve_fs(fs, meta)
+        axis_time = -1 if meta.get("axis_time", -1) is None else _normalize_axis(meta.get("axis_time", -1), x.ndim)
+        table, detector_meta = _ringdown_ping_detect_core(
+            x,
+            fs=fs_val,
+            axis_time=axis_time,
+            band_hz=band_hz,
+            threshold_db=threshold_db,
+            min_duration_ms=min_duration_ms,
+            max_duration_ms=max_duration_ms,
+            refractory_ms=refractory_ms,
+            max_bandwidth_hz=max_bandwidth_hz,
+            min_decay_r2=min_decay_r2,
+        )
+        if table.shape[0] == 0:
+            payload = write_array_result(
+                array=np.empty((0, len(SOI_CLUSTER_COLUMNS)), dtype=np.float64),
+                out_ref=out_ref,
+                tool="soi_detect",
+                fs=fs_val,
+                axis_time=None,
+                units="soi-cluster-table",
+                channels=[],
+                extra_meta={
+                    "columns": list(SOI_CLUSTER_COLUMNS),
+                    "detector_meta": detector_meta,
+                    "source_event_count": 0,
+                },
+            )
+            payload["count"] = 0
+            payload["match_count"] = 0
+            return payload
+
+        cluster_gap_s_v = _validate_nonnegative_float("cluster_gap_s", cluster_gap_s)
+        min_cluster_duration_s_v = _validate_nonnegative_float("min_cluster_duration_s", min_cluster_duration_s)
+        max_cluster_duration_s_v = _validate_nonnegative_float("max_cluster_duration_s", max_cluster_duration_s)
+        if max_cluster_duration_s_v <= min_cluster_duration_s_v:
+            raise ToolError(
+                "E_PARAM_RANGE",
+                "max_cluster_duration_s must be greater than min_cluster_duration_s",
+                {
+                    "min_cluster_duration_s": min_cluster_duration_s_v,
+                    "max_cluster_duration_s": max_cluster_duration_s_v,
+                },
+            )
+        min_events_i = _validate_positive_int("min_events", min_events, 2)
+        min_hop_hz_v = _validate_nonnegative_float("min_hop_hz", min_hop_hz)
+        score_threshold_v = float(score_threshold)
+        if not (0.0 <= score_threshold_v <= 1.0):
+            raise ToolError("E_PARAM_RANGE", "score_threshold must lie in [0, 1]", {"score_threshold": score_threshold})
+
+        gap_values = [0.1, 0.5] if gap_range_s is None else _coerce_float_sequence("gap_range_s", gap_range_s)
+        if len(gap_values) != 2:
+            raise ToolError("E_PARAM_RANGE", "gap_range_s must contain [min_s, max_s]", {"gap_range_s": gap_range_s})
+        gap_min_s, gap_max_s = sorted(float(value) for value in gap_values)
+        if gap_min_s <= 0.0 or gap_max_s <= gap_min_s:
+            raise ToolError("E_PARAM_RANGE", "gap_range_s must satisfy 0 < min < max", {"gap_range_s": gap_values})
+
+        density_values = [20.0, 150.0] if density_range_per_10s is None else _coerce_float_sequence("density_range_per_10s", density_range_per_10s)
+        if len(density_values) != 2:
+            raise ToolError(
+                "E_PARAM_RANGE",
+                "density_range_per_10s must contain [min_density, max_density]",
+                {"density_range_per_10s": density_range_per_10s},
+            )
+        density_min, density_max = sorted(float(value) for value in density_values)
+        if density_min <= 0.0 or density_max <= density_min:
+            raise ToolError(
+                "E_PARAM_RANGE",
+                "density_range_per_10s must satisfy 0 < min < max",
+                {"density_range_per_10s": density_values},
+            )
+
+        columns = detector_meta["columns"]
+        channel_col = int(columns.index("channel_index"))
+        start_col = int(columns.index("start_time_s"))
+        end_col = int(columns.index("end_time_s"))
+        peak_col = int(columns.index("peak_time_s"))
+        duration_col = int(columns.index("duration_ms"))
+        freq_col = int(columns.index("center_freq_hz"))
+        bandwidth_col = int(columns.index("bandwidth_hz"))
+        decay_col = int(columns.index("decay_r2"))
+        band_low_hz, band_high_hz = detector_meta["band_hz"]
+
+        rows: list[list[float]] = []
+        cluster_id = 0
+        for channel_value in sorted(set(table[:, channel_col].astype(int).tolist())):
+            channel_table = table[table[:, channel_col].astype(int) == channel_value]
+            order = np.argsort(channel_table[:, peak_col])
+            channel_table = channel_table[order]
+            if channel_table.shape[0] < min_events_i:
+                continue
+
+            start_index = 0
+            for idx in range(1, channel_table.shape[0]):
+                gap_s = float(channel_table[idx, peak_col] - channel_table[idx - 1, peak_col])
+                if gap_s > cluster_gap_s_v:
+                    cluster_events = channel_table[start_index:idx]
+                    if cluster_events.shape[0] >= min_events_i:
+                        peak_times = cluster_events[:, peak_col]
+                        ipis = np.diff(peak_times)
+                        if ipis.size > 0:
+                            duration_s = float(cluster_events[-1, end_col] - cluster_events[0, start_col])
+                            density_per_10s = (10.0 * cluster_events.shape[0]) / max(duration_s, np.finfo(np.float64).tiny)
+                            mean_ipi_s = float(np.mean(ipis))
+                            ipi_cv = float(np.std(ipis) / max(mean_ipi_s, np.finfo(np.float64).tiny))
+                            gap_in_range_ratio = float(np.mean((ipis >= gap_min_s) & (ipis <= gap_max_s)))
+                            freqs = cluster_events[:, freq_col]
+                            bandwidths = cluster_events[:, bandwidth_col]
+                            decay_r2 = cluster_events[:, decay_col]
+                            hop_ratio = float(np.mean(np.abs(np.diff(freqs)) >= min_hop_hz_v)) if freqs.size > 1 else 0.0
+                            freq_low_hz = float(np.min(freqs))
+                            freq_high_hz = float(np.max(freqs))
+                            freq_span_hz = float(freq_high_hz - freq_low_hz)
+                            in_band_ratio = float(np.mean((freqs >= band_low_hz) & (freqs <= band_high_hz)))
+                            narrowband_ratio = float(np.mean(bandwidths <= max_bandwidth_hz))
+                            duration_score = _bounded_score(
+                                duration_s,
+                                min_cluster_duration_s_v,
+                                max_cluster_duration_s_v,
+                                max(1.0, min_cluster_duration_s_v * 0.5),
+                                max_cluster_duration_s_v * 1.5,
+                            )
+                            density_score = _bounded_score(
+                                density_per_10s,
+                                density_min,
+                                density_max,
+                                max(1.0, density_min * 0.5),
+                                density_max * 1.5,
+                            )
+                            irregularity_score = float(max(0.0, min(1.0, (ipi_cv - 0.05) / 0.25)))
+                            span_score = float(max(0.0, min(1.0, freq_span_hz / 2000.0)))
+                            shape_score = float(max(0.0, min(1.0, np.nanmedian(decay_r2))))
+                            score = float(
+                                (0.18 * duration_score)
+                                + (0.18 * density_score)
+                                + (0.18 * gap_in_range_ratio)
+                                + (0.12 * irregularity_score)
+                                + (0.12 * in_band_ratio)
+                                + (0.10 * narrowband_ratio)
+                                + (0.07 * hop_ratio)
+                                + (0.05 * span_score)
+                                + (0.0 * shape_score)
+                            )
+                            is_match = float(
+                                score >= score_threshold_v
+                                and duration_s >= min_cluster_duration_s_v
+                                and duration_s <= max_cluster_duration_s_v
+                                and density_per_10s >= density_min
+                                and density_per_10s <= density_max
+                                and gap_in_range_ratio >= 0.6
+                                and in_band_ratio >= 0.8
+                                and narrowband_ratio >= 0.8
+                                and hop_ratio >= 0.3
+                            )
+                            rows.append(
+                                [
+                                    float(cluster_id),
+                                    float(channel_value),
+                                    float(cluster_events[0, start_col]),
+                                    float(cluster_events[-1, end_col]),
+                                    duration_s,
+                                    float(cluster_events.shape[0]),
+                                    density_per_10s,
+                                    mean_ipi_s,
+                                    ipi_cv,
+                                    gap_in_range_ratio,
+                                    freq_low_hz,
+                                    freq_high_hz,
+                                    freq_span_hz,
+                                    in_band_ratio,
+                                    narrowband_ratio,
+                                    hop_ratio,
+                                    score,
+                                    is_match,
+                                ]
+                            )
+                            cluster_id += 1
+                    start_index = idx
+
+            cluster_events = channel_table[start_index:]
+            if cluster_events.shape[0] >= min_events_i:
+                peak_times = cluster_events[:, peak_col]
+                ipis = np.diff(peak_times)
+                if ipis.size > 0:
+                    duration_s = float(cluster_events[-1, end_col] - cluster_events[0, start_col])
+                    density_per_10s = (10.0 * cluster_events.shape[0]) / max(duration_s, np.finfo(np.float64).tiny)
+                    mean_ipi_s = float(np.mean(ipis))
+                    ipi_cv = float(np.std(ipis) / max(mean_ipi_s, np.finfo(np.float64).tiny))
+                    gap_in_range_ratio = float(np.mean((ipis >= gap_min_s) & (ipis <= gap_max_s)))
+                    freqs = cluster_events[:, freq_col]
+                    bandwidths = cluster_events[:, bandwidth_col]
+                    decay_r2 = cluster_events[:, decay_col]
+                    hop_ratio = float(np.mean(np.abs(np.diff(freqs)) >= min_hop_hz_v)) if freqs.size > 1 else 0.0
+                    freq_low_hz = float(np.min(freqs))
+                    freq_high_hz = float(np.max(freqs))
+                    freq_span_hz = float(freq_high_hz - freq_low_hz)
+                    in_band_ratio = float(np.mean((freqs >= band_low_hz) & (freqs <= band_high_hz)))
+                    narrowband_ratio = float(np.mean(bandwidths <= max_bandwidth_hz))
+                    duration_score = _bounded_score(
+                        duration_s,
+                        min_cluster_duration_s_v,
+                        max_cluster_duration_s_v,
+                        max(1.0, min_cluster_duration_s_v * 0.5),
+                        max_cluster_duration_s_v * 1.5,
+                    )
+                    density_score = _bounded_score(
+                        density_per_10s,
+                        density_min,
+                        density_max,
+                        max(1.0, density_min * 0.5),
+                        density_max * 1.5,
+                    )
+                    irregularity_score = float(max(0.0, min(1.0, (ipi_cv - 0.05) / 0.25)))
+                    span_score = float(max(0.0, min(1.0, freq_span_hz / 2000.0)))
+                    shape_score = float(max(0.0, min(1.0, np.nanmedian(decay_r2))))
+                    score = float(
+                        (0.18 * duration_score)
+                        + (0.18 * density_score)
+                        + (0.18 * gap_in_range_ratio)
+                        + (0.12 * irregularity_score)
+                        + (0.12 * in_band_ratio)
+                        + (0.10 * narrowband_ratio)
+                        + (0.07 * hop_ratio)
+                        + (0.05 * span_score)
+                        + (0.0 * shape_score)
+                    )
+                    is_match = float(
+                        score >= score_threshold_v
+                        and duration_s >= min_cluster_duration_s_v
+                        and duration_s <= max_cluster_duration_s_v
+                        and density_per_10s >= density_min
+                        and density_per_10s <= density_max
+                        and gap_in_range_ratio >= 0.6
+                        and in_band_ratio >= 0.8
+                        and narrowband_ratio >= 0.8
+                        and hop_ratio >= 0.3
+                    )
+                    rows.append(
+                        [
+                            float(cluster_id),
+                            float(channel_value),
+                            float(cluster_events[0, start_col]),
+                            float(cluster_events[-1, end_col]),
+                            duration_s,
+                            float(cluster_events.shape[0]),
+                            density_per_10s,
+                            mean_ipi_s,
+                            ipi_cv,
+                            gap_in_range_ratio,
+                            freq_low_hz,
+                            freq_high_hz,
+                            freq_span_hz,
+                            in_band_ratio,
+                            narrowband_ratio,
+                            hop_ratio,
+                            score,
+                            is_match,
+                        ]
+                    )
+                    cluster_id += 1
+
+        cluster_table = np.asarray(rows, dtype=np.float64) if rows else np.empty((0, len(SOI_CLUSTER_COLUMNS)), dtype=np.float64)
+        payload = write_array_result(
+            array=cluster_table,
+            out_ref=out_ref,
+            tool="soi_detect",
+            fs=fs_val,
+            axis_time=None,
+            units="soi-cluster-table",
+            channels=[],
+            extra_meta={
+                "columns": list(SOI_CLUSTER_COLUMNS),
+                "detector_meta": detector_meta,
+                "gap_range_s": [gap_min_s, gap_max_s],
+                "cluster_gap_s": cluster_gap_s_v,
+                "min_cluster_duration_s": min_cluster_duration_s_v,
+                "max_cluster_duration_s": max_cluster_duration_s_v,
+                "density_range_per_10s": [density_min, density_max],
+                "min_events": min_events_i,
+                "min_hop_hz": min_hop_hz_v,
+                "score_threshold": score_threshold_v,
+                "source_event_count": int(table.shape[0]),
+            },
+        )
+        payload["count"] = int(cluster_table.shape[0])
+        payload["match_count"] = int(np.sum(cluster_table[:, -1] > 0.0)) if cluster_table.size else 0
+        return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
 def click_detect(
     *,
     x_ref: str,

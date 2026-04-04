@@ -79,10 +79,12 @@ from acoustic_mcp.services import (
     resample_poly,
     rfft,
     rfftfreq,
+    ringdown_ping_detect,
     rms,
     sample_to_time,
     scalar_to_text,
     sideband_detect,
+    soi_detect,
     snr_estimate,
     spl,
     spectral_peak_pick,
@@ -834,6 +836,121 @@ class ServiceTests(unittest.TestCase):
         trains = np.load(trains_path)
         self.assertEqual(trains.shape, (1, 8))
         self.assertAlmostEqual(float(trains[0, 5]), 0.2, places=3)
+
+    def test_ringdown_ping_detect_measures_hopped_pings(self) -> None:
+        fs = 32000.0
+        duration_s = 2.0
+        n = int(round(duration_s * fs))
+        x = np.zeros(n, dtype=np.float64)
+        start_times = [0.20, 0.48, 0.83, 1.21]
+        freqs_hz = [3450.0, 4725.0, 6180.0, 7420.0]
+        ping_duration_s = 0.008
+        tau_s = 0.0022
+        amp = 0.9
+        ping_len = int(round(ping_duration_s * fs))
+        tt = np.arange(ping_len, dtype=np.float64) / fs
+        for start_time_s, freq_hz in zip(start_times, freqs_hz, strict=True):
+            start = int(round(start_time_s * fs))
+            ping = amp * np.exp(-tt / tau_s) * np.sin(2.0 * np.pi * freq_hz * tt)
+            x[start : start + ping_len] += ping
+
+        x_path = self.tmp_path / "x_ringdown.npy"
+        events_path = self.tmp_path / "ringdown_events.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        result = ringdown_ping_detect(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(events_path),
+            fs=fs,
+            band_hz=[3000.0, 8000.0],
+            threshold_db=12.0,
+            min_duration_ms=3.0,
+            max_duration_ms=12.0,
+            refractory_ms=60.0,
+            max_bandwidth_hz=500.0,
+            min_decay_r2=0.1,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 4)
+
+        events = np.load(events_path)
+        self.assertEqual(events.shape, (4, 15))
+        self.assertTrue(np.allclose(events[:, 7], np.array(start_times), atol=0.01))
+        self.assertTrue(np.all(np.abs(events[:, 9] - np.array(freqs_hz)) < 180.0))
+        self.assertTrue(np.all(events[:, 10] <= 500.0))
+        self.assertTrue(np.all(events[:, 14] >= 0.1))
+
+    def test_soi_detect_identifies_dense_irregular_hopping_cluster(self) -> None:
+        fs = 32000.0
+        duration_s = 14.0
+        n = int(round(duration_s * fs))
+        x = np.zeros(n, dtype=np.float64)
+        rng = np.random.default_rng(7)
+        gaps_s = [0.12, 0.18, 0.27, 0.34, 0.44, 0.22, 0.39, 0.15]
+        freqs_hz = [3225.0, 3650.0, 4180.0, 4630.0, 5175.0, 5810.0, 6440.0, 7080.0, 7740.0]
+        ping_duration_s = 0.007
+        tau_s = 0.002
+        amp = 0.75
+        ping_len = int(round(ping_duration_s * fs))
+        tt = np.arange(ping_len, dtype=np.float64) / fs
+
+        event_times: list[float] = []
+        current_time_s = 0.8
+        gap_idx = 0
+        while current_time_s <= 12.0:
+            event_times.append(current_time_s)
+            current_time_s += gaps_s[gap_idx % len(gaps_s)]
+            gap_idx += 1
+
+        selected_freqs = rng.choice(freqs_hz, size=len(event_times), replace=True)
+        for event_time_s, freq_hz in zip(event_times, selected_freqs.tolist(), strict=True):
+            start = int(round(event_time_s * fs))
+            ping = amp * np.exp(-tt / tau_s) * np.sin(2.0 * np.pi * float(freq_hz) * tt)
+            x[start : start + ping_len] += ping
+
+        x += 0.002 * rng.standard_normal(n)
+
+        x_path = self.tmp_path / "x_soi.npy"
+        soi_path = self.tmp_path / "soi_clusters.npy"
+        np.save(x_path, x)
+        write_meta(x_path, fs=fs)
+
+        result = soi_detect(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(soi_path),
+            fs=fs,
+            band_hz=[3000.0, 8000.0],
+            threshold_db=10.0,
+            min_duration_ms=3.0,
+            max_duration_ms=12.0,
+            refractory_ms=60.0,
+            max_bandwidth_hz=500.0,
+            min_decay_r2=0.05,
+            cluster_gap_s=0.7,
+            gap_range_s=[0.1, 0.5],
+            min_cluster_duration_s=10.0,
+            max_cluster_duration_s=20.0,
+            density_range_per_10s=[20.0, 150.0],
+            min_events=20,
+            min_hop_hz=150.0,
+            score_threshold=0.6,
+        )
+        self.assertTrue(result["ok"])
+        self.assertGreaterEqual(result["count"], 1)
+        self.assertGreaterEqual(result["match_count"], 1)
+
+        clusters = np.load(soi_path)
+        best_idx = int(np.argmax(clusters[:, 16]))
+        best = clusters[best_idx]
+        self.assertGreaterEqual(float(best[4]), 10.0)
+        self.assertLessEqual(float(best[4]), 20.0)
+        self.assertGreaterEqual(float(best[5]), 20.0)
+        self.assertGreaterEqual(float(best[9]), 0.6)
+        self.assertGreaterEqual(float(best[13]), 0.8)
+        self.assertGreaterEqual(float(best[14]), 0.8)
+        self.assertGreaterEqual(float(best[16]), 0.6)
+        self.assertEqual(float(best[17]), 1.0)
 
     def test_whistle_track_and_fm_sweep_detect(self) -> None:
         fs = 8000.0
@@ -1804,7 +1921,9 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("cepstrum\t", output)
         self.assertIn("modulation_spectrum\t", output)
         self.assertIn("click_detect\t", output)
+        self.assertIn("ringdown_ping_detect\t", output)
         self.assertIn("pulse_train_detect\t", output)
+        self.assertIn("soi_detect\t", output)
         self.assertIn("whistle_track\t", output)
         self.assertIn("fm_sweep_detect\t", output)
         self.assertIn("transient_call_segment\t", output)

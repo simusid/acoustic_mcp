@@ -66,10 +66,12 @@ from .services import (
     resample_poly,
     rfft,
     rfftfreq,
+    ringdown_ping_detect,
     rms,
     sample_to_time,
     scalar_to_text,
     sideband_detect,
+    soi_detect,
     snr_estimate,
     spl,
     spectral_peak_pick,
@@ -614,6 +616,34 @@ def tool_click_detect(
     )
 
 
+@mcp.tool(name="ringdown_ping_detect")
+def tool_ringdown_ping_detect(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_hz: list[float] | None = None,
+    threshold_db: float | None = None,
+    min_duration_ms: float = 3.0,
+    max_duration_ms: float = 15.0,
+    refractory_ms: float = 40.0,
+    max_bandwidth_hz: float = 500.0,
+    min_decay_r2: float = 0.2,
+) -> dict:
+    """Detect short damped narrowband pings and measure their frequency/decay features."""
+    return ringdown_ping_detect(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        band_hz=band_hz,
+        threshold_db=threshold_db,
+        min_duration_ms=min_duration_ms,
+        max_duration_ms=max_duration_ms,
+        refractory_ms=refractory_ms,
+        max_bandwidth_hz=max_bandwidth_hz,
+        min_decay_r2=min_decay_r2,
+    )
+
+
 @mcp.tool(name="pulse_train_detect")
 def tool_pulse_train_detect(
     events_ref: str,
@@ -629,6 +659,50 @@ def tool_pulse_train_detect(
         min_count=min_count,
         period_range_s=period_range_s,
         jitter_tol=jitter_tol,
+    )
+
+
+@mcp.tool(name="soi_detect")
+def tool_soi_detect(
+    x_ref: str,
+    out_ref: str,
+    fs: float,
+    band_hz: list[float] | None = None,
+    threshold_db: float | None = None,
+    min_duration_ms: float = 3.0,
+    max_duration_ms: float = 15.0,
+    refractory_ms: float = 40.0,
+    max_bandwidth_hz: float = 500.0,
+    min_decay_r2: float = 0.2,
+    cluster_gap_s: float = 0.75,
+    gap_range_s: list[float] | None = None,
+    min_cluster_duration_s: float = 10.0,
+    max_cluster_duration_s: float = 20.0,
+    density_range_per_10s: list[float] | None = None,
+    min_events: int = 20,
+    min_hop_hz: float = 150.0,
+    score_threshold: float = 0.6,
+) -> dict:
+    """Detect dense irregular clusters of hopped ringdown pings that match the SOI profile."""
+    return soi_detect(
+        x_ref=x_ref,
+        out_ref=out_ref,
+        fs=fs,
+        band_hz=band_hz,
+        threshold_db=threshold_db,
+        min_duration_ms=min_duration_ms,
+        max_duration_ms=max_duration_ms,
+        refractory_ms=refractory_ms,
+        max_bandwidth_hz=max_bandwidth_hz,
+        min_decay_r2=min_decay_r2,
+        cluster_gap_s=cluster_gap_s,
+        gap_range_s=gap_range_s,
+        min_cluster_duration_s=min_cluster_duration_s,
+        max_cluster_duration_s=max_cluster_duration_s,
+        density_range_per_10s=density_range_per_10s,
+        min_events=min_events,
+        min_hop_hz=min_hop_hz,
+        score_threshold=score_threshold,
     )
 
 
