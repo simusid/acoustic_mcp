@@ -183,7 +183,7 @@ Notes:
 1. `band_noise_levels`
 2. `ambient_noise_summary`
 
-## 8.3 Proposed Image-Derived Spectrogram Interop (Not Yet Implemented)
+## 8.3 Image-Derived Spectrogram Interop
 These tools are intended for cases where users only have a rendered spectrogram image
 exported from plotting software such as `matplotlib.pyplot` rather than the original
 numeric STFT/LOFAR matrix. They are explicitly approximate and should not be treated
@@ -201,6 +201,13 @@ Optional follow-ons:
 8. `resample_image_matrix`
 9. `binarize_spectrogram_image`
 10. `estimate_spectrogram_quality`
+
+## 8.4 Plot Rendering Utilities
+These tools render numeric arrays out to image files for inspection, handoff, or
+reporting workflows.
+
+1. `save_matplotlib_plot`
+2. `save_spectrogram_image`
 
 ## 9) Per-Tool Contracts (P0)
 
@@ -656,6 +663,47 @@ Rules:
 - Response uses the standard text-artifact result shape from Section 4.4.
 - If image quality is low or JPEG artifacts are detected, return warnings.
 
+### 9.28 `save_matplotlib_plot`
+Request:
+```json
+{
+  "out_ref": "file:///abs/path/plot.png",
+  "plot_type": "plot",
+  "x_ref": "file:///abs/path/x.npy",
+  "y_ref": "file:///abs/path/y.npy",
+  "title": "Example",
+  "xlabel": "Time (s)",
+  "ylabel": "Amplitude",
+  "dpi": 150
+}
+```
+Rules:
+- `out_ref` must end with `png|jpg|jpeg`.
+- `plot_type` enum: `plot|scatter|imshow|matshow`.
+- `plot` and `scatter` accept `y_ref` or `data_ref`; `x_ref` is optional.
+- `imshow` and `matshow` require a 2D `data_ref`.
+- Metadata should include image size, mime type, dpi, and `plot_type`.
+
+### 9.29 `save_spectrogram_image`
+Request:
+```json
+{
+  "S_ref": "file:///abs/path/spec.npy",
+  "out_ref": "file:///abs/path/spec.png",
+  "channel": 0,
+  "cmap": "magma",
+  "origin": "lower",
+  "colorbar": true,
+  "db_scale": true,
+  "dpi": 150
+}
+```
+Rules:
+- `S_ref` must resolve to a spectrogram-like matrix with frequency/time on the last two axes.
+- If one extra non-frequency axis is present, `channel` selects which slice to render.
+- When metadata provides calibrated frequency/time ranges, the renderer should prefer those axes for labeling and extent.
+- `db_scale=true` should convert non-dB spectrogram values to a dB display scale for rendering only.
+
 ## 10) Numeric Tolerances (Acceptance Tests)
 - `irfft(rfft(x))` max abs error <= `1e-6` for `float32`, `1e-12` for `float64`.
 - `istft(stft(x))` SNR >= `60 dB` for default Hann 75% overlap.
@@ -676,4 +724,4 @@ Rules:
 5. Levels/features
 6. Acoustic specialty tools (`gcc_phat`, `rt60`)
 7. P1 expansion
-8. Image-derived spectrogram interop (proposed; PNG first, JPG best-effort)
+8. Image-derived spectrogram interop and plot rendering

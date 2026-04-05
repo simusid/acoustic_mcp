@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import shutil
 import subprocess
 import tempfile
@@ -184,6 +185,77 @@ def _resolve_design_cutoff(cutoff: Any, fs: float | None) -> tuple[float | list[
 
 def _uri_from_path(path: Path) -> str:
     return f"file://{path}"
+
+
+def _validate_output_image_ref(out_ref: str) -> tuple[Path, str, str]:
+    out_path = ref_to_path(out_ref, "out_ref", allow_fragment=False)
+    suffix = out_path.suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg"}:
+        raise ToolError("E_REF_INVALID", "out_ref must end with .png, .jpg, or .jpeg", {"path": str(out_path)})
+
+    image_format = "png" if suffix == ".png" else "jpeg"
+    mime_type = "image/png" if image_format == "png" else "image/jpeg"
+    return out_path, image_format, mime_type
+
+
+def _validate_positive_float(name: str, value: float) -> float:
+    try:
+        value_f = float(value)
+    except Exception as exc:
+        raise ToolError("E_PARAM_RANGE", f"{name} must be numeric", {name: value}) from exc
+    if not math.isfinite(value_f) or value_f <= 0.0:
+        raise ToolError("E_PARAM_RANGE", f"{name} must be > 0", {name: value_f})
+    return value_f
+
+
+def _validate_optional_float(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        value_f = float(value)
+    except Exception as exc:
+        raise ToolError("E_PARAM_RANGE", f"{name} must be numeric", {name: value}) from exc
+    if not math.isfinite(value_f):
+        raise ToolError("E_PARAM_RANGE", f"{name} must be finite", {name: value_f})
+    return value_f
+
+
+def _validate_optional_alpha(alpha: float | None) -> float | None:
+    if alpha is None:
+        return None
+    alpha_f = _validate_optional_float("alpha", alpha)
+    assert alpha_f is not None
+    if alpha_f < 0.0 or alpha_f > 1.0:
+        raise ToolError("E_PARAM_RANGE", "alpha must lie in [0, 1]", {"alpha": alpha_f})
+    return alpha_f
+
+
+def _load_real_array(array_ref: str, field_name: str) -> tuple[np.ndarray, dict[str, Any]]:
+    arr, meta = load_array(array_ref, field_name)
+    arr_np = np.asarray(arr)
+    if np.iscomplexobj(arr_np):
+        imag_max = float(np.max(np.abs(np.imag(arr_np)))) if arr_np.size else 0.0
+        if imag_max > 1e-12:
+            raise ToolError("E_DTYPE_UNSUPPORTED", f"{field_name} must be real-valued for plotting", {"max_imag": imag_max})
+        arr_np = np.real(arr_np)
+    return np.asarray(arr_np), meta
+
+
+def _import_matplotlib_pyplot() -> Any:
+    try:
+        cache_dir = Path(tempfile.gettempdir()) / "acoustic_mcp_matplotlib"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("MPLCONFIGDIR", str(cache_dir))
+        os.environ.setdefault("XDG_CACHE_HOME", str(cache_dir))
+
+        import matplotlib
+
+        matplotlib.use("Agg", force=True)
+        from matplotlib import pyplot as plt
+
+        return plt
+    except Exception as exc:
+        raise ToolError("E_INTERNAL", "matplotlib is required for plot rendering", {"message": str(exc)}) from exc
 
 
 def _grayscale_image_plane(image: np.ndarray) -> np.ndarray:
@@ -374,6 +446,266 @@ def _one_sided_freq_grid(n_bins: int, fs: float) -> np.ndarray:
     n_bins_i = _validate_positive_int("n_bins", n_bins, 1)
     n_fft = 1 if n_bins_i == 1 else 2 * (n_bins_i - 1)
     return np.fft.rfftfreq(n_fft, d=1.0 / fs).astype(np.float64, copy=False)
+
+
+def _axis_extent_from_grid(grid: np.ndarray) -> tuple[float, float]:
+    grid_arr = np.asarray(grid, dtype=np.float64).reshape(-1)
+    if grid_arr.size == 0:
+        return -0.5, 0.5
+    if grid_arr.size == 1:
+        return float(grid_arr[0] - 0.5), float(grid_arr[0] + 0.5)
+    step = float((grid_arr[-1] - grid_arr[0]) / (grid_arr.size - 1))
+    return float(grid_arr[0] - 0.5 * step), float(grid_arr[-1] + 0.5 * step)
+
+
+def _save_rendered_figure(
+    fig: Any,
+    *,
+    out_ref: str,
+    tool: str,
+    plot_type: str,
+    dpi: int,
+    warnings: list[str] | None = None,
+    extra_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out_path, image_format, mime_type = _validate_output_image_ref(out_ref)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        fig.savefig(out_path, format=image_format, dpi=dpi, bbox_inches="tight", facecolor="white")
+    except Exception as exc:
+        raise ToolError("E_REF_WRITE", "Failed to save plot image", {"path": str(out_path), "message": str(exc)}) from exc
+
+    width_px = None
+    height_px = None
+    image_mode = None
+    try:
+        with Image.open(out_path) as img:
+            width_px, height_px = img.size
+            image_mode = img.mode
+    except Exception:
+        pass
+
+    return write_file_result(
+        out_ref=out_ref,
+        tool=tool,
+        axis_time=None,
+        units="image",
+        channels=[],
+        warnings=warnings,
+        extra_meta={
+            "format": image_format,
+            "mime_type": mime_type,
+            "plot_type": plot_type,
+            "dpi": int(dpi),
+            "width_px": width_px,
+            "height_px": height_px,
+            "image_mode": image_mode,
+            **(extra_meta or {}),
+        },
+    )
+
+
+def _resolve_plot_series(
+    *,
+    data_ref: str | None,
+    x_ref: str | None,
+    y_ref: str | None,
+) -> tuple[np.ndarray | None, np.ndarray, dict[str, Any]]:
+    if y_ref is not None:
+        y, y_meta = _load_real_array(y_ref, "y_ref")
+    elif data_ref is not None:
+        y, y_meta = _load_real_array(data_ref, "data_ref")
+    else:
+        raise ToolError("E_PARAM_MISSING", "plot and scatter require y_ref or data_ref", {})
+
+    x = None
+    if x_ref is not None:
+        x, _ = _load_real_array(x_ref, "x_ref")
+
+    if y.ndim not in {1, 2}:
+        raise ToolError("E_SHAPE_MISMATCH", "plot/scatter data must be 1D or 2D", {"shape": list(y.shape)})
+    if x is not None and x.ndim not in {1, 2}:
+        raise ToolError("E_SHAPE_MISMATCH", "x_ref must be 1D or 2D", {"shape": list(x.shape)})
+
+    if y.ndim == 1:
+        if x is not None and x.shape != y.shape:
+            raise ToolError("E_SHAPE_MISMATCH", "x_ref and y_ref must have matching 1D shapes", {"x_shape": list(x.shape), "y_shape": list(y.shape)})
+        return x, y, y_meta
+
+    if x is None:
+        return None, y, y_meta
+    if x.ndim == 1 and x.shape[0] == y.shape[-1]:
+        return x, y, y_meta
+    if x.shape != y.shape:
+        raise ToolError(
+            "E_SHAPE_MISMATCH",
+            "For 2D plot/scatter data, x_ref must be 1D with matching sample count or match y_ref exactly",
+            {"x_shape": list(x.shape), "y_shape": list(y.shape)},
+        )
+    return x, y, y_meta
+
+
+def _plot_series_labels(meta: dict[str, Any], n_series: int) -> list[str] | None:
+    channels = meta.get("channels")
+    if isinstance(channels, list) and len(channels) == n_series:
+        return [str(label) for label in channels]
+    if n_series > 1:
+        return [f"series_{idx}" for idx in range(n_series)]
+    return None
+
+
+def _render_line_plot(
+    ax: Any,
+    *,
+    x: np.ndarray | None,
+    y: np.ndarray,
+    meta: dict[str, Any],
+    fmt: str,
+    marker: str | None,
+    linestyle: str | None,
+    color: str | None,
+    alpha: float | None,
+) -> None:
+    kwargs: dict[str, Any] = {}
+    if marker is not None:
+        kwargs["marker"] = marker
+    if linestyle is not None:
+        kwargs["linestyle"] = linestyle
+    if color is not None:
+        kwargs["color"] = color
+    if alpha is not None:
+        kwargs["alpha"] = alpha
+
+    if y.ndim == 1:
+        x_use = np.arange(y.shape[0], dtype=np.float64) if x is None else np.asarray(x, dtype=np.float64)
+        if fmt and not kwargs:
+            ax.plot(x_use, y, fmt)
+        else:
+            ax.plot(x_use, y, **kwargs)
+        return
+
+    labels = _plot_series_labels(meta, y.shape[0])
+    for idx in range(y.shape[0]):
+        x_row = np.arange(y.shape[-1], dtype=np.float64) if x is None else (x if x.ndim == 1 else x[idx])
+        label = None if labels is None else labels[idx]
+        if fmt and not kwargs:
+            ax.plot(x_row, y[idx], fmt, label=label)
+        else:
+            ax.plot(x_row, y[idx], label=label, **kwargs)
+    if labels is not None:
+        ax.legend()
+
+
+def _render_scatter_plot(
+    ax: Any,
+    *,
+    x: np.ndarray | None,
+    y: np.ndarray,
+    meta: dict[str, Any],
+    color: str | None,
+    alpha: float | None,
+    marker: str | None,
+    size: float | None,
+) -> None:
+    kwargs: dict[str, Any] = {}
+    if color is not None:
+        kwargs["color"] = color
+    if alpha is not None:
+        kwargs["alpha"] = alpha
+    if marker is not None:
+        kwargs["marker"] = marker
+    if size is not None:
+        kwargs["s"] = size
+
+    if y.ndim == 1:
+        x_use = np.arange(y.shape[0], dtype=np.float64) if x is None else np.asarray(x, dtype=np.float64)
+        ax.scatter(x_use, y, **kwargs)
+        return
+
+    labels = _plot_series_labels(meta, y.shape[0])
+    for idx in range(y.shape[0]):
+        x_row = np.arange(y.shape[-1], dtype=np.float64) if x is None else (x if x.ndim == 1 else x[idx])
+        label = None if labels is None else labels[idx]
+        ax.scatter(x_row, y[idx], label=label, **kwargs)
+    if labels is not None:
+        ax.legend()
+
+
+def _spectrogram_plane_with_meta(S: np.ndarray, meta: dict[str, Any], channel: int) -> tuple[np.ndarray, dict[str, Any]]:
+    if S.ndim < 2:
+        raise ToolError("E_SHAPE_MISMATCH", "S_ref must be at least 2D", {"shape": list(S.shape)})
+
+    axis_time_n = _normalize_axis(meta.get("axis_time", -1), S.ndim)
+    axis_freq_n = S.ndim - 2 if axis_time_n == S.ndim - 1 else _normalize_axis(-2, S.ndim)
+    if axis_freq_n == axis_time_n:
+        raise ToolError("E_AXIS_INVALID", "axis_freq and axis_time must be different", {"axis_time": axis_time_n})
+
+    other_axes = [idx for idx in range(S.ndim) if idx not in {axis_freq_n, axis_time_n}]
+    S_work = np.asarray(S)
+    if other_axes:
+        if len(other_axes) != 1:
+            raise ToolError(
+                "E_SHAPE_MISMATCH",
+                "save_spectrogram_image supports at most one non-frequency, non-time axis",
+                {"shape": list(S.shape), "other_axes": other_axes},
+            )
+        axis_channel = other_axes[0]
+        if channel < 0 or channel >= S.shape[axis_channel]:
+            raise ToolError("E_PARAM_RANGE", "channel is out of range", {"channel": channel, "channels": S.shape[axis_channel]})
+        S_work = np.take(S_work, indices=channel, axis=axis_channel)
+        if axis_channel < axis_freq_n:
+            axis_freq_n -= 1
+        if axis_channel < axis_time_n:
+            axis_time_n -= 1
+
+    plane = _spectral_plane_2d(S_work, axis_freq=axis_freq_n, axis_time=axis_time_n)
+    return plane, meta
+
+
+def _spectrogram_plot_geometry(meta: dict[str, Any], n_freq: int, n_time: int) -> tuple[list[float], str, str]:
+    fs_val = None
+    fs_meta = meta.get("fs")
+    if fs_meta is not None:
+        try:
+            fs_val = float(fs_meta)
+        except Exception:
+            fs_val = None
+
+    time_label = "Frame"
+    freq_label = "Frequency Bin"
+
+    time_range = meta.get("time_range_s")
+    if isinstance(time_range, list) and len(time_range) == 2:
+        try:
+            time_grid = np.linspace(float(time_range[0]), float(time_range[1]), max(n_time, 1), dtype=np.float64)
+            time_label = "Time (s)"
+        except Exception:
+            time_grid = np.arange(n_time, dtype=np.float64)
+    else:
+        time_step_s = _spectral_time_step_s(meta, fs_val, n_time)
+        if time_step_s is not None:
+            time_grid = np.arange(n_time, dtype=np.float64) * time_step_s
+            time_label = "Time (s)"
+        else:
+            time_grid = np.arange(n_time, dtype=np.float64)
+
+    freq_range = meta.get("freq_range_hz")
+    if isinstance(freq_range, list) and len(freq_range) == 2:
+        try:
+            freq_grid = np.linspace(float(freq_range[0]), float(freq_range[1]), max(n_freq, 1), dtype=np.float64)
+            freq_label = "Frequency (Hz)"
+        except Exception:
+            freq_grid = np.arange(n_freq, dtype=np.float64)
+    elif fs_val is not None:
+        freq_grid = _one_sided_freq_grid(n_freq, fs_val)
+        freq_label = "Frequency (Hz)"
+    else:
+        freq_grid = np.arange(n_freq, dtype=np.float64)
+
+    x0, x1 = _axis_extent_from_grid(time_grid)
+    y0, y1 = _axis_extent_from_grid(freq_grid)
+    return [x0, x1, y0, y1], time_label, freq_label
 
 
 def _frame_peak_rows(
@@ -1311,6 +1643,251 @@ def summarize_spectrogram_matrix(
         payload["persistent_line_count"] = int(len(persistent_lines))
         payload["tonal_track_count"] = int(tonal_tracks)
         return payload
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def save_matplotlib_plot(
+    *,
+    out_ref: str,
+    plot_type: str,
+    data_ref: str | None = None,
+    x_ref: str | None = None,
+    y_ref: str | None = None,
+    title: str | None = None,
+    xlabel: str | None = None,
+    ylabel: str | None = None,
+    cmap: str = "viridis",
+    origin: str = "upper",
+    aspect: str = "auto",
+    interpolation: str = "nearest",
+    colorbar: bool = False,
+    grid: bool = False,
+    dpi: int = 150,
+    fig_width: float = 8.0,
+    fig_height: float = 4.5,
+    vmin: float | None = None,
+    vmax: float | None = None,
+    alpha: float | None = None,
+    s: float | None = 20.0,
+    fmt: str = "-",
+    marker: str | None = None,
+    linestyle: str | None = None,
+    color: str | None = None,
+) -> dict[str, Any]:
+    try:
+        plot_type_use = str(plot_type).strip().lower()
+        if plot_type_use not in {"plot", "scatter", "imshow", "matshow"}:
+            raise ToolError("E_PARAM_RANGE", "plot_type must be plot|scatter|imshow|matshow", {"plot_type": plot_type})
+
+        origin_use = str(origin).strip().lower()
+        if origin_use not in {"upper", "lower"}:
+            raise ToolError("E_PARAM_RANGE", "origin must be upper|lower", {"origin": origin})
+
+        aspect_use = str(aspect).strip().lower()
+        if aspect_use not in {"auto", "equal"}:
+            raise ToolError("E_PARAM_RANGE", "aspect must be auto|equal", {"aspect": aspect})
+
+        dpi_i = _validate_positive_int("dpi", dpi, 1)
+        fig_width_f = _validate_positive_float("fig_width", fig_width)
+        fig_height_f = _validate_positive_float("fig_height", fig_height)
+        alpha_f = _validate_optional_alpha(alpha)
+        size_f = _validate_optional_float("s", s)
+        vmin_f = _validate_optional_float("vmin", vmin)
+        vmax_f = _validate_optional_float("vmax", vmax)
+        if vmin_f is not None and vmax_f is not None and vmax_f <= vmin_f:
+            raise ToolError("E_PARAM_RANGE", "vmax must be > vmin", {"vmin": vmin_f, "vmax": vmax_f})
+
+        plt = _import_matplotlib_pyplot()
+        fig, ax = plt.subplots(figsize=(fig_width_f, fig_height_f), constrained_layout=True)
+        warnings_out: list[str] = []
+
+        try:
+            if plot_type_use in {"plot", "scatter"}:
+                x, y, y_meta = _resolve_plot_series(data_ref=data_ref, x_ref=x_ref, y_ref=y_ref)
+                if colorbar:
+                    warnings_out.append("colorbar ignored for plot/scatter")
+                if plot_type_use == "plot":
+                    _render_line_plot(
+                        ax,
+                        x=x,
+                        y=np.asarray(y, dtype=np.float64),
+                        meta=y_meta,
+                        fmt=fmt,
+                        marker=marker,
+                        linestyle=linestyle,
+                        color=color,
+                        alpha=alpha_f,
+                    )
+                else:
+                    _render_scatter_plot(
+                        ax,
+                        x=x,
+                        y=np.asarray(y, dtype=np.float64),
+                        meta=y_meta,
+                        color=color,
+                        alpha=alpha_f,
+                        marker=marker,
+                        size=size_f,
+                    )
+            else:
+                if data_ref is None:
+                    raise ToolError("E_PARAM_MISSING", "imshow/matshow require data_ref", {})
+                data, _ = _load_real_array(data_ref, "data_ref")
+                if data.ndim != 2:
+                    raise ToolError("E_SHAPE_MISMATCH", "imshow/matshow data_ref must be 2D", {"shape": list(data.shape)})
+                if plot_type_use == "imshow":
+                    artist = ax.imshow(
+                        data,
+                        cmap=cmap,
+                        origin=origin_use,
+                        aspect=aspect_use,
+                        interpolation=interpolation,
+                        vmin=vmin_f,
+                        vmax=vmax_f,
+                        alpha=alpha_f,
+                    )
+                else:
+                    artist = ax.matshow(
+                        data,
+                        cmap=cmap,
+                        vmin=vmin_f,
+                        vmax=vmax_f,
+                        alpha=alpha_f,
+                    )
+                    ax.set_aspect(aspect_use)
+                    if origin_use == "lower":
+                        ax.invert_yaxis()
+                if colorbar:
+                    fig.colorbar(artist, ax=ax)
+
+            if title:
+                ax.set_title(title)
+            if xlabel:
+                ax.set_xlabel(xlabel)
+            if ylabel:
+                ax.set_ylabel(ylabel)
+            if grid:
+                ax.grid(True)
+
+            return _save_rendered_figure(
+                fig,
+                out_ref=out_ref,
+                tool="save_matplotlib_plot",
+                plot_type=plot_type_use,
+                dpi=dpi_i,
+                warnings=warnings_out,
+                extra_meta={
+                    "plot_title": title,
+                    "xlabel": xlabel,
+                    "ylabel": ylabel,
+                    "cmap": cmap if plot_type_use in {"imshow", "matshow"} else None,
+                    "origin": origin_use if plot_type_use in {"imshow", "matshow"} else None,
+                    "aspect": aspect_use if plot_type_use in {"imshow", "matshow"} else None,
+                },
+            )
+        finally:
+            plt.close(fig)
+    except Exception as exc:
+        return safe_error_payload(exc)
+
+
+def save_spectrogram_image(
+    *,
+    S_ref: str,
+    out_ref: str,
+    channel: int = 0,
+    cmap: str = "magma",
+    origin: str = "lower",
+    colorbar: bool = True,
+    db_scale: bool = True,
+    title: str | None = None,
+    xlabel: str | None = None,
+    ylabel: str | None = None,
+    dpi: int = 150,
+    fig_width: float = 8.0,
+    fig_height: float = 4.5,
+    vmin: float | None = None,
+    vmax: float | None = None,
+) -> dict[str, Any]:
+    try:
+        origin_use = str(origin).strip().lower()
+        if origin_use not in {"upper", "lower"}:
+            raise ToolError("E_PARAM_RANGE", "origin must be upper|lower", {"origin": origin})
+
+        dpi_i = _validate_positive_int("dpi", dpi, 1)
+        fig_width_f = _validate_positive_float("fig_width", fig_width)
+        fig_height_f = _validate_positive_float("fig_height", fig_height)
+        channel_i = int(channel)
+        if channel_i < 0:
+            raise ToolError("E_PARAM_RANGE", "channel must be >= 0", {"channel": channel})
+        vmin_f = _validate_optional_float("vmin", vmin)
+        vmax_f = _validate_optional_float("vmax", vmax)
+        if vmin_f is not None and vmax_f is not None and vmax_f <= vmin_f:
+            raise ToolError("E_PARAM_RANGE", "vmax must be > vmin", {"vmin": vmin_f, "vmax": vmax_f})
+
+        S, meta = _load_real_array(S_ref, "S_ref")
+        plane, plane_meta = _spectrogram_plane_with_meta(S, meta, channel_i)
+        plane_plot = np.asarray(plane, dtype=np.float64)
+        warnings_out: list[str] = []
+
+        units = str(plane_meta.get("units", "") or "")
+        if db_scale and "db" not in units.lower():
+            power_value = plane_meta.get("power", 2.0)
+            try:
+                power_f = float(power_value)
+            except Exception:
+                power_f = 2.0
+            scale = 20.0 if math.isclose(power_f, 1.0, rel_tol=1e-9, abs_tol=1e-9) else 10.0
+            plane_plot = scale * np.log10(np.maximum(plane_plot, np.finfo(np.float64).tiny))
+            units = "dB"
+        elif db_scale and "db" in units.lower():
+            warnings_out.append("db_scale requested but S_ref already appears to be in dB")
+
+        extent, default_xlabel, default_ylabel = _spectrogram_plot_geometry(plane_meta, plane_plot.shape[0], plane_plot.shape[1])
+        xlabel_use = xlabel or default_xlabel
+        ylabel_use = ylabel or default_ylabel
+
+        plt = _import_matplotlib_pyplot()
+        fig, ax = plt.subplots(figsize=(fig_width_f, fig_height_f), constrained_layout=True)
+        try:
+            artist = ax.imshow(
+                plane_plot,
+                cmap=cmap,
+                origin=origin_use,
+                aspect="auto",
+                interpolation="nearest",
+                extent=extent,
+                vmin=vmin_f,
+                vmax=vmax_f,
+            )
+            ax.set_xlabel(xlabel_use)
+            ax.set_ylabel(ylabel_use)
+            if title:
+                ax.set_title(title)
+            if colorbar:
+                colorbar_obj = fig.colorbar(artist, ax=ax)
+                if units:
+                    colorbar_obj.set_label(units)
+
+            return _save_rendered_figure(
+                fig,
+                out_ref=out_ref,
+                tool="save_spectrogram_image",
+                plot_type="spectrogram",
+                dpi=dpi_i,
+                warnings=warnings_out,
+                extra_meta={
+                    "channel": channel_i,
+                    "xlabel": xlabel_use,
+                    "ylabel": ylabel_use,
+                    "cmap": cmap,
+                    "origin": origin_use,
+                    "db_scale": bool(db_scale),
+                },
+            )
+        finally:
+            plt.close(fig)
     except Exception as exc:
         return safe_error_payload(exc)
 

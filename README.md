@@ -352,6 +352,24 @@ Important limitations:
 - `png` should be treated as the preferred input; `jpg` should be best-effort only because compression artifacts can create false lines and blur narrowband content.
 - V1 should prefer manual crop boxes and manually supplied axis limits over OCR-heavy automation.
 
+## Plot Rendering
+The server can also render numeric arrays back out to image files for downstream use in
+reports, UI prototypes, or quick-look diagnostics.
+
+Tools:
+- `save_spectrogram_image(S_ref, out_ref, channel=0, cmap="magma", origin="lower", colorbar=True, db_scale=True, title=None, xlabel=None, ylabel=None, dpi=150, fig_width=8.0, fig_height=4.5, vmin=None, vmax=None)`
+- `save_matplotlib_plot(out_ref, plot_type, data_ref=None, x_ref=None, y_ref=None, title=None, xlabel=None, ylabel=None, cmap="viridis", origin="upper", aspect="auto", interpolation="nearest", colorbar=False, grid=False, dpi=150, fig_width=8.0, fig_height=4.5, vmin=None, vmax=None, alpha=None, s=20.0, fmt="-", marker=None, linestyle=None, color=None)`
+
+Supported output formats:
+- `png`
+- `jpg`
+- `jpeg`
+
+Typical workflows:
+1. Compute a spectrogram-like matrix with `spectrogram(...)` or `lofar_spectrogram(...)`.
+2. Render it with `save_spectrogram_image(...)`.
+3. For general line, scatter, or matrix plots, call `save_matplotlib_plot(...)` with `plot_type` set to `plot`, `scatter`, `imshow`, or `matshow`.
+
 Run the local tests:
 
 ```bash

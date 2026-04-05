@@ -82,6 +82,8 @@ from acoustic_mcp.services import (
     ringdown_ping_detect,
     rms,
     sample_to_time,
+    save_matplotlib_plot,
+    save_spectrogram_image,
     scalar_to_text,
     sideband_detect,
     soi_detect,
@@ -390,6 +392,96 @@ class ServiceTests(unittest.TestCase):
         summary_text = summary_path.read_text(encoding="utf-8")
         self.assertIn("Spectrogram Matrix Summary", summary_text)
         self.assertIn("Persistent line candidates", summary_text)
+
+    def test_save_spectrogram_image_and_generic_matplotlib_plots(self) -> None:
+        fs = 8000.0
+        t = np.arange(0.0, 0.25, 1.0 / fs, dtype=np.float64)
+        x = np.sin(2.0 * np.pi * 440.0 * t) + 0.5 * np.sin(2.0 * np.pi * 1200.0 * t)
+        x_path = self.tmp_path / "x_plot.npy"
+        np.save(x_path, x)
+
+        spec_path = self.tmp_path / "spec_plot.npy"
+        spec_result = spectrogram(
+            x_ref=to_uri(x_path),
+            out_ref=to_uri(spec_path),
+            fs=fs,
+            frame_len=128,
+            hop_len=64,
+            n_fft=128,
+            power=2.0,
+        )
+        self.assertTrue(spec_result["ok"])
+
+        spec_png = self.tmp_path / "spectrogram.png"
+        save_spec_result = save_spectrogram_image(
+            S_ref=to_uri(spec_path),
+            out_ref=to_uri(spec_png),
+            title="Example Spectrogram",
+        )
+        self.assertTrue(save_spec_result["ok"])
+        self.assertTrue(spec_png.exists())
+        with Image.open(spec_png) as img:
+            self.assertEqual(img.format, "PNG")
+            self.assertGreater(img.size[0], 10)
+            self.assertGreater(img.size[1], 10)
+        spec_meta = json.loads(Path(str(spec_png) + ".meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(spec_meta["plot_type"], "spectrogram")
+        self.assertEqual(spec_meta["format"], "png")
+
+        x_line = np.linspace(0.0, 1.0, 10, dtype=np.float64)
+        y_line = x_line**2
+        x_line_path = self.tmp_path / "line_x.npy"
+        y_line_path = self.tmp_path / "line_y.npy"
+        np.save(x_line_path, x_line)
+        np.save(y_line_path, y_line)
+
+        line_png = self.tmp_path / "line.png"
+        line_result = save_matplotlib_plot(
+            out_ref=to_uri(line_png),
+            plot_type="plot",
+            x_ref=to_uri(x_line_path),
+            y_ref=to_uri(y_line_path),
+            title="Line Plot",
+            grid=True,
+        )
+        self.assertTrue(line_result["ok"])
+        with Image.open(line_png) as img:
+            self.assertEqual(img.format, "PNG")
+
+        scatter_jpg = self.tmp_path / "scatter.jpg"
+        scatter_result = save_matplotlib_plot(
+            out_ref=to_uri(scatter_jpg),
+            plot_type="scatter",
+            x_ref=to_uri(x_line_path),
+            y_ref=to_uri(y_line_path),
+            color="red",
+        )
+        self.assertTrue(scatter_result["ok"])
+        with Image.open(scatter_jpg) as img:
+            self.assertEqual(img.format, "JPEG")
+
+        image_matrix = np.arange(16, dtype=np.float64).reshape(4, 4)
+        image_path = self.tmp_path / "image_matrix.npy"
+        np.save(image_path, image_matrix)
+
+        imshow_png = self.tmp_path / "imshow.png"
+        imshow_result = save_matplotlib_plot(
+            out_ref=to_uri(imshow_png),
+            plot_type="imshow",
+            data_ref=to_uri(image_path),
+            colorbar=True,
+        )
+        self.assertTrue(imshow_result["ok"])
+
+        matshow_png = self.tmp_path / "matshow.png"
+        matshow_result = save_matplotlib_plot(
+            out_ref=to_uri(matshow_png),
+            plot_type="matshow",
+            data_ref=to_uri(image_path),
+        )
+        self.assertTrue(matshow_result["ok"])
+        with Image.open(matshow_png) as img:
+            self.assertEqual(img.format, "PNG")
 
     def test_tdoa_from_gcc_matches_gcc_phat_peak(self) -> None:
         fs = 8000.0
@@ -1933,6 +2025,8 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("read_image\t", output)
         self.assertIn("crop_plot_region\t", output)
         self.assertIn("spectrogram_image_to_matrix\t", output)
+        self.assertIn("save_matplotlib_plot\t", output)
+        self.assertIn("save_spectrogram_image\t", output)
         self.assertIn("calibrate_spectrogram_axes\t", output)
         self.assertIn("summarize_spectrogram_matrix\t", output)
         self.assertIn("tdoa_from_gcc\t", output)
